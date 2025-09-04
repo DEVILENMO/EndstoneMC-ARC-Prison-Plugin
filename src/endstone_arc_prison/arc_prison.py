@@ -1,0 +1,1118 @@
+import datetime
+import os
+import json
+
+from endstone.command import Command, CommandSender
+from endstone.event import EventPriority, ServerLoadEvent, event_handler, BlockBreakEvent, BlockPlaceEvent, PlayerInteractEvent, PlayerCommandEvent
+from endstone.plugin import Plugin
+from endstone.form import ActionForm, ModalForm, Label, TextInput
+
+from .DatabaseManager import DatabaseManager
+from .LanguageManager import LanguageManager
+
+
+class ARCPrisonPlugin(Plugin):
+    prefix = "ARCPrisonPlugin"
+    api_version = "0.10"
+    load = "POSTWORLD"
+
+    commands = {
+        "prison": {
+            "description": "Main command for the plugin",
+            "usages": ["/prison"],
+            "permissions": ["arc_prison.command.prison"],
+        },
+        "setprisonpos": {
+            "description": "Set prison position and dimension, op only.",
+            "usages": ["/setprisonpos [prison|release]"]
+        },
+        "jail": {
+            "description": "Jail a player for specified time, op only.",
+            "usages": ["/jail [PlayerName: string] [Minutes: int] [Reason: string]"]
+        }
+    }
+
+    permissions = {
+        "python_example.prison": {
+            "description": "Allow all users to use.",
+            "default": False
+        }
+    }
+
+    def _safe_log(self, level: str, message: str):
+        """
+        安全的日志记录方法，在logger未初始化时使用print
+        :param level: 日志级别 (info, warning, error)
+        :param message: 日志消息
+        """
+        if hasattr(self, 'logger') and self.logger is not None:
+            if level.lower() == 'info':
+                self.logger.info(message)
+            elif level.lower() == 'warning':
+                self.logger.warning(message)
+            elif level.lower() == 'error':
+                self.logger.error(message)
+            else:
+                self.logger.info(message)
+        else:
+            # 如果logger未初始化，使用print
+            print(f"[{level.upper()}] {message}")
+
+    def on_load(self) -> None:
+        self._safe_log('info', "[ARCPrison]on_load is called!")
+        
+        # 初始化语言管理器
+        self.language_manager = LanguageManager("CN")
+        
+        # 初始化数据库管理器
+        db_path = os.path.join("plugins", "ARCPrison", "prison.db")
+        self.db_manager = DatabaseManager(db_path)
+        
+        # 创建监狱位置表
+        self._create_prison_table()
+
+    def on_enable(self) -> None:
+        self._safe_log('info', "[ARCPrison]on_enable is called!")
+        self.register_events(self)
+        
+        # 启动10秒定时器检查监狱状态
+        self._start_prison_monitor_timer()
+
+    def on_disable(self) -> None:
+        self._safe_log('info', "on_disable is called!")
+        
+        # 取消监控定时器
+        if hasattr(self, 'monitor_task') and self.monitor_task:
+            self.monitor_task.cancel()
+            self._safe_log('info', "[ARCPrison] Prison monitor timer cancelled")
+        
+        # 关闭数据库连接
+        if hasattr(self, 'db_manager'):
+            self.db_manager.close()
+    
+    def on_command(self, sender: CommandSender, command: Command, args: list[str]) -> bool:
+        match command.name:
+            case "prison":
+                if hasattr(sender, 'location') and hasattr(sender, 'send_form'):
+                    self._show_prison_panel(sender)
+                else:
+                    sender.send_message(self.language_manager.GetText("PLAYER_ONLY_COMMAND"))
+            case "setprisonpos":
+                return self._handle_set_prison_pos(sender, args)
+            case "jail":
+                return self._handle_jail_command(sender, args)
+        return True
+    
+    # 数据库
+    def _create_prison_table(self) -> None:
+        """创建监狱相关数据表"""
+        # 创建监狱位置表
+        position_fields = {
+            "id": "INTEGER PRIMARY KEY AUTOINCREMENT",
+            "prison_x": "REAL NOT NULL",
+            "prison_y": "REAL NOT NULL", 
+            "prison_z": "REAL NOT NULL",
+            "prison_dimension": "TEXT NOT NULL",
+            "release_x": "REAL",
+            "release_y": "REAL",
+            "release_z": "REAL", 
+            "release_dimension": "TEXT",
+            "set_by": "TEXT NOT NULL",
+            "set_time": "TEXT NOT NULL"
+        }
+        
+        if self.db_manager.create_table("prison_positions", position_fields):
+            self._safe_log('info', "[ARCPrison] Prison positions table created successfully")
+        else:
+            self._safe_log('error', "[ARCPrison] Failed to create prison positions table")
+        
+        # 创建坐牢玩家表
+        prisoner_fields = {
+            "id": "INTEGER PRIMARY KEY AUTOINCREMENT",
+            "player_name": "TEXT NOT NULL UNIQUE",
+            "player_uuid": "TEXT NOT NULL",
+            "prison_time": "TEXT NOT NULL",  # 入狱时间
+            "sentence_duration": "INTEGER NOT NULL",  # 坐牢期限（分钟）
+            "sentence_end_time": "TEXT NOT NULL",  # 刑期结束时间
+            "reason": "TEXT NOT NULL",  # 入狱原因
+            "jailed_by": "TEXT NOT NULL",  # 执行者
+            "is_active": "INTEGER NOT NULL DEFAULT 1"  # 是否处于服刑状态 (0: 已释放, 1: 服刑中)
+        }
+        
+        if self.db_manager.create_table("prisoners", prisoner_fields):
+            self._safe_log('info', "[ARCPrison] Prisoners table created successfully")
+        else:
+            self._safe_log('error', "[ARCPrison] Failed to create prisoners table")
+    
+    # 事件监听器 - 拦截坐牢玩家的操作
+    @event_handler
+    def on_block_break(self, event: BlockBreakEvent):
+        """拦截坐牢玩家的方块破坏"""
+        if event.player.is_op:
+            return
+        
+        if self.api_is_player_imprisoned(event.player.name):
+            event.is_cancelled = True
+            event.player.send_message(self.language_manager.GetText("PRISONER_CANNOT_BREAK_BLOCKS"))
+            self._safe_log('info', f"[ARCPrison] Prevented imprisoned player {event.player.name} from breaking blocks")
+    
+    @event_handler  
+    def on_block_place(self, event: BlockPlaceEvent):
+        """拦截坐牢玩家的方块放置"""
+        if event.player.is_op:
+            return
+            
+        if self.api_is_player_imprisoned(event.player.name):
+            event.is_cancelled = True
+            event.player.send_message(self.language_manager.GetText("PRISONER_CANNOT_PLACE_BLOCKS"))
+            self._safe_log('info', f"[ARCPrison] Prevented imprisoned player {event.player.name} from placing blocks")
+    
+    @event_handler
+    def on_player_interact(self, event: PlayerInteractEvent):
+        """拦截坐牢玩家的交互操作"""
+        if event.player.is_op:
+            return
+            
+        if self.api_is_player_imprisoned(event.player.name):
+            event.is_cancelled = True
+            event.player.send_message(self.language_manager.GetText("PRISONER_CANNOT_INTERACT"))
+            self._safe_log('info', f"[ARCPrison] Prevented imprisoned player {event.player.name} from interacting")
+    
+    @event_handler
+    def on_player_command(self, event: PlayerCommandEvent):
+        """拦截坐牢玩家的命令执行"""
+        if event.player.is_op:
+            return
+            
+        if self.api_is_player_imprisoned(event.player.name):
+            event.is_cancelled = True
+            event.player.send_message(self.language_manager.GetText("PRISONER_CANNOT_USE_COMMANDS"))
+            self._safe_log('info', f"[ARCPrison] Prevented imprisoned player {event.player.name} from using command: {event.command}")
+    
+    # 主要功能
+    # 监狱监控系统
+    def _start_prison_monitor_timer(self):
+        """启动监狱监控定时器"""
+        try:
+            # 使用服务器调度器每10秒执行一次检查
+            self.monitor_task = self.server.scheduler.run_task(
+                plugin=self,
+                task=self._prison_monitor_callback,
+                delay=0,        # 立即开始
+                period=200      # 每200 ticks (10秒) 重复执行
+            )
+            self._safe_log('info', "[ARCPrison] Prison monitor timer started (10 second interval)")
+        except Exception as e:
+            self._safe_log('error', f"[ARCPrison] Failed to start prison monitor timer: {str(e)}")
+    
+    def _prison_monitor_callback(self):
+        """监狱监控定时器回调"""
+        try:
+            # 获取所有在监狱的玩家
+            imprisoned_players = self.db_manager.query_all(
+                "SELECT * FROM prisoners WHERE is_active = 1"
+            )
+            
+            if not imprisoned_players:
+                return
+            
+            # 获取监狱位置
+            prison_pos = self.db_manager.query_one("SELECT * FROM prison_positions ORDER BY id DESC LIMIT 1")
+            if not prison_pos:
+                return
+            
+            current_time = datetime.datetime.now()
+            
+            for prisoner in imprisoned_players:
+                player_name = prisoner['player_name']
+                
+                # 检查刑期是否结束
+                end_time = datetime.datetime.strptime(prisoner['sentence_end_time'], "%Y-%m-%d %H:%M:%S")
+                if current_time >= end_time:
+                    # 自动释放
+                    self._release_player(player_name)
+                    continue
+                
+                # 检查玩家是否在线且距离监狱位置
+                online_player = self.server.get_player(player_name)
+                if online_player is not None:
+                    self._check_prisoner_location(online_player, prison_pos)
+                    
+        except Exception as e:
+            self._safe_log('error', f"[ARCPrison] Prison monitor callback error: {str(e)}")
+    
+    def _check_prisoner_location(self, player, prison_pos):
+        """检查坐牢玩家的位置，如果距离监狱太远则传送回去"""
+        try:
+            player_loc = player.location
+            
+            # 检查是否在同一维度
+            if player_loc.dimension.name != prison_pos['prison_dimension']:
+                # 不在同一维度，传送回监狱
+                self._teleport_player_to_prison(player.name)
+                player.send_message(self.language_manager.GetText("PRISONER_TELEPORTED_BACK_DIMENSION"))
+                self._safe_log('info', f"[ARCPrison] Teleported {player.name} back to prison (wrong dimension)")
+                return
+            
+            # 计算曼哈顿距离
+            prison_x, prison_y, prison_z = prison_pos['prison_x'], prison_pos['prison_y'], prison_pos['prison_z']
+            distance = self._calculate_manhattan_distance(
+                (player_loc.x, player_loc.y, player_loc.z),
+                (prison_x, prison_y, prison_z)
+            )
+            
+            # 如果距离大于20，传送回监狱
+            if distance > 20:
+                self._teleport_player_to_prison(player.name)
+                player.send_message(self.language_manager.GetText("PRISONER_TELEPORTED_BACK_DISTANCE").format(int(distance)))
+                self._safe_log('info', f"[ARCPrison] Teleported {player.name} back to prison (distance: {distance:.1f})")
+                
+        except Exception as e:
+            self._safe_log('error', f"[ARCPrison] Check prisoner location error: {str(e)}")
+    
+    def _handle_set_prison_pos(self, sender: CommandSender, args: list[str]) -> bool:
+        """处理设置监狱位置命令"""
+        # 检查是否为玩家
+        if not (hasattr(sender, 'location') and hasattr(sender, 'is_op')):
+            sender.send_message(self.language_manager.GetText("PLAYER_ONLY_COMMAND"))
+            return True
+            
+        # 检查是否为OP
+        if not sender.is_op:
+            sender.send_message(self.language_manager.GetText("NO_PERMISSION"))
+            return True
+        
+        # 确定设置类型（监狱位置 或 出狱位置）
+        pos_type = "prison"  # 默认设置监狱位置
+        if args and len(args) > 0:
+            if args[0].lower() in ["release", "出狱"]:
+                pos_type = "release"
+            elif args[0].lower() in ["prison", "监狱"]:
+                pos_type = "prison"
+            else:
+                sender.send_message(self.language_manager.GetText("SETPRISONPOS_USAGE"))
+                return True
+            
+        player = sender
+        location = player.location
+        
+        # 获取当前位置和维度信息
+        x = location.x
+        y = location.y
+        z = location.z
+        dimension = location.dimension.name
+        player_name = player.name
+        current_time = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        
+        # 获取现有的监狱配置
+        existing_prison = self.db_manager.query_one("SELECT * FROM prison_positions ORDER BY id DESC LIMIT 1")
+        
+        if pos_type == "prison":
+            # 设置监狱位置
+            data = {
+                "prison_x": x,
+                "prison_y": y,
+                "prison_z": z,
+                "prison_dimension": dimension,
+                "release_x": existing_prison.get("release_x") if existing_prison else None,
+                "release_y": existing_prison.get("release_y") if existing_prison else None,
+                "release_z": existing_prison.get("release_z") if existing_prison else None,
+                "release_dimension": existing_prison.get("release_dimension") if existing_prison else None,
+                "set_by": player_name,
+                "set_time": current_time
+            }
+            
+            # 清除旧记录并插入新记录
+            self.db_manager.execute("DELETE FROM prison_positions")
+            
+            if self.db_manager.insert("prison_positions", data):
+                sender.send_message(self.language_manager.GetText("PRISON_POSITION_SET").format(x, y, z, dimension))
+                self._safe_log('info', f"[ARCPrison] Prison position set by {player_name} at ({x:.2f}, {y:.2f}, {z:.2f}) in dimension {dimension}")
+            else:
+                sender.send_message(self.language_manager.GetText("PRISON_POSITION_SET_FAILED"))
+                self._safe_log('error', "[ARCPrison] Failed to set prison position")
+                
+        else:
+            # 设置出狱位置
+            if not existing_prison:
+                sender.send_message(self.language_manager.GetText("SET_PRISON_FIRST"))
+                return True
+                
+            # 更新出狱位置
+            success = self.db_manager.update(
+                table='prison_positions',
+                data={
+                    'release_x': x,
+                    'release_y': y,
+                    'release_z': z,
+                    'release_dimension': dimension
+                },
+                where='id = ?',
+                params=(existing_prison['id'],)
+            )
+            
+            if success:
+                sender.send_message(self.language_manager.GetText("RELEASE_POSITION_SET").format(x, y, z, dimension))
+                self._safe_log('info', f"[ARCPrison] Release position set by {player_name} at ({x:.2f}, {y:.2f}, {z:.2f}) in dimension {dimension}")
+            else:
+                sender.send_message(self.language_manager.GetText("RELEASE_POSITION_SET_FAILED"))
+                self._safe_log('error', "[ARCPrison] Failed to set release position")
+            
+        return True
+    
+    def _handle_jail_command(self, sender: CommandSender, args: list[str]) -> bool:
+        """处理关入监狱命令"""
+        # 检查是否为OP
+        if not sender.is_op:
+            sender.send_message(self.language_manager.GetText("NO_PERMISSION"))
+            return True
+        
+        # 检查参数
+        if len(args) < 2:
+            sender.send_message(self.language_manager.GetText("JAIL_USAGE"))
+            return True
+        
+        player_name = args[0]
+        try:
+            duration_minutes = int(args[1])
+            if duration_minutes <= 0:
+                sender.send_message(self.language_manager.GetText("TIME_MUST_POSITIVE"))
+                return True
+        except ValueError:
+            sender.send_message(self.language_manager.GetText("TIME_MUST_NUMBER"))
+            return True
+        
+        # 获取原因（可选）
+        reason = " ".join(args[2:]) if len(args) > 2 else self.language_manager.GetText("NO_REASON_SPECIFIED")
+        if not reason.strip():
+            reason = self.language_manager.GetText("NO_REASON_SPECIFIED")
+        
+        # 获取执行者名称
+        executor_name = sender.name if hasattr(sender, 'location') else "控制台"
+        
+        # 检查监狱是否已设置
+        prison_pos = self.db_manager.query_one("SELECT * FROM prison_positions ORDER BY id DESC LIMIT 1")
+        if not prison_pos:
+            sender.send_message(self.language_manager.GetText("PRISON_NOT_SET"))
+            return True
+        
+        # 关入监狱
+        if self.api_jail_player(player_name, duration_minutes, reason, executor_name):
+            sender.send_message(self.language_manager.GetText("JAIL_SUCCESS").format(player_name, duration_minutes))
+            sender.send_message(self.language_manager.GetText("JAIL_REASON").format(reason))
+            
+            # 如果玩家在线，通知其他在线玩家
+            self.server.broadcast_message(self.language_manager.GetText("JAIL_BROADCAST").format(player_name, reason, duration_minutes))
+        else:
+            sender.send_message(self.language_manager.GetText("JAIL_FAILED").format(player_name))
+        
+        return True
+
+    # 监狱管理面板系统
+    def _show_prison_panel(self, player):
+        """显示监狱信息面板"""
+        try:
+            # 获取所有在监狱的玩家
+            imprisoned_players = self.db_manager.query_all(
+                "SELECT * FROM prisoners WHERE is_active = 1 ORDER BY sentence_end_time ASC"
+            )
+            
+            # 构建显示内容
+            if not imprisoned_players:
+                content = self.language_manager.GetText("PRISON_PANEL_NO_PRISONERS")
+            else:
+                prisoner_list = []
+                current_time = datetime.datetime.now()
+                
+                for prisoner in imprisoned_players:
+                    end_time = datetime.datetime.strptime(prisoner['sentence_end_time'], "%Y-%m-%d %H:%M:%S")
+                    remaining_minutes = int((end_time - current_time).total_seconds() / 60)
+                    
+                    if remaining_minutes <= 0:
+                        remaining_text = self.language_manager.GetText("PRISON_PANEL_EXPIRED")
+                    else:
+                        hours = remaining_minutes // 60
+                        minutes = remaining_minutes % 60
+                        if hours > 0:
+                            remaining_text = self.language_manager.GetText("PRISON_PANEL_TIME_HOURS_MINUTES").format(hours, minutes)
+                        else:
+                            remaining_text = self.language_manager.GetText("PRISON_PANEL_TIME_MINUTES").format(minutes)
+                    
+                    prisoner_info = self.language_manager.GetText("PRISON_PANEL_PRISONER_INFO").format(
+                        prisoner['player_name'],
+                        remaining_text,
+                        prisoner['reason']
+                    )
+                    prisoner_list.append(prisoner_info)
+                
+                content = self.language_manager.GetText("PRISON_PANEL_HEADER") + "\n" + "\n".join(prisoner_list)
+            
+            # 创建面板
+            prison_panel = ActionForm(
+                title=self.language_manager.GetText("PRISON_PANEL_TITLE"),
+                content=content
+            )
+            
+            # 如果是OP，添加关押玩家按钮
+            if player.is_op:
+                prison_panel.add_button(
+                    self.language_manager.GetText("PRISON_PANEL_JAIL_BUTTON"),
+                    on_click=lambda sender: self._show_jail_player_select_panel(sender)
+                )
+                
+                # 添加释放玩家按钮（只有存在在押犯人时才显示）
+                if imprisoned_players:
+                    prison_panel.add_button(
+                        self.language_manager.GetText("PRISON_PANEL_RELEASE_BUTTON"),
+                        on_click=lambda sender: self._show_release_player_select_panel(sender)
+                    )
+            
+            # 添加关闭按钮
+            prison_panel.add_button(
+                self.language_manager.GetText("PRISON_PANEL_CLOSE_BUTTON"),
+                on_click=lambda sender: None  # 关闭面板
+            )
+            
+            player.send_form(prison_panel)
+            
+        except Exception as e:
+            self._safe_log('error', f"[ARCPrison] Show prison panel error: {str(e)}")
+            player.send_message(self.language_manager.GetText("PRISON_PANEL_ERROR"))
+    
+    def _show_jail_player_select_panel(self, player):
+        """显示选择要关押的玩家面板"""
+        try:
+            online_players = self.server.online_players
+            # 过滤掉自己和已经在监狱的玩家
+            available_players = []
+            for p in online_players:
+                if p.name != player.name and not self.api_is_player_imprisoned(p.name):
+                    available_players.append(p)
+            
+            if not available_players:
+                # 没有可关押的玩家
+                no_players_form = ActionForm(
+                    title=self.language_manager.GetText("JAIL_SELECT_PANEL_TITLE"),
+                    content=self.language_manager.GetText("JAIL_SELECT_NO_PLAYERS"),
+                    on_close=lambda sender: self._show_prison_panel(sender)
+                )
+                player.send_form(no_players_form)
+                return
+            
+            # 创建玩家选择面板
+            player_select_panel = ActionForm(
+                title=self.language_manager.GetText("JAIL_SELECT_PANEL_TITLE"),
+                content=self.language_manager.GetText("JAIL_SELECT_CONTENT")
+            )
+            
+            # 为每个可关押的玩家添加按钮
+            for target_player in available_players:
+                player_select_panel.add_button(
+                    target_player.name,
+                    on_click=lambda sender, target=target_player: self._show_jail_input_panel(sender, target)
+                )
+            
+            # 添加返回按钮
+            player_select_panel.add_button(
+                self.language_manager.GetText("JAIL_SELECT_BACK_BUTTON"),
+                on_click=lambda sender: self._show_prison_panel(sender)
+            )
+            
+            player.send_form(player_select_panel)
+            
+        except Exception as e:
+            self._safe_log('error', f"[ARCPrison] Show jail player select panel error: {str(e)}")
+            player.send_message(self.language_manager.GetText("PRISON_PANEL_ERROR"))
+    
+    def _show_jail_input_panel(self, player, target_player):
+        """显示关押参数输入面板"""
+        try:
+            # 添加信息标签
+            info_label = Label(
+                text=self.language_manager.GetText("JAIL_INPUT_INFO_LABEL").format(target_player.name)
+            )
+            
+            # 坐牢时长输入
+            duration_input = TextInput(
+                label=self.language_manager.GetText("JAIL_INPUT_DURATION_LABEL"),
+                placeholder=self.language_manager.GetText("JAIL_INPUT_DURATION_PLACEHOLDER"),
+                default_value="30"
+            )
+            
+            # 坐牢原因输入
+            reason_input = TextInput(
+                label=self.language_manager.GetText("JAIL_INPUT_REASON_LABEL"),
+                placeholder=self.language_manager.GetText("JAIL_INPUT_REASON_PLACEHOLDER"),
+                default_value=""
+            )
+            
+            def try_jail_player(sender, json_str: str):
+                try:
+                    data = json.loads(json_str)
+                    duration_str = data[1]  # 时长输入
+                    reason = data[2] if data[2].strip() else self.language_manager.GetText("NO_REASON_SPECIFIED")  # 原因输入
+                    
+                    # 验证时长
+                    try:
+                        duration_minutes = int(duration_str)
+                        if duration_minutes <= 0:
+                            raise ValueError("Duration must be positive")
+                    except ValueError:
+                        result_form = ActionForm(
+                            title=self.language_manager.GetText("JAIL_RESULT_PANEL_TITLE"),
+                            content=self.language_manager.GetText("JAIL_INPUT_INVALID_DURATION"),
+                            on_close=lambda s: self._show_jail_input_panel(s, target_player)
+                        )
+                        sender.send_form(result_form)
+                        return
+                    
+                    # 检查监狱是否已设置
+                    prison_pos = self.db_manager.query_one("SELECT * FROM prison_positions ORDER BY id DESC LIMIT 1")
+                    if not prison_pos:
+                        result_form = ActionForm(
+                            title=self.language_manager.GetText("JAIL_RESULT_PANEL_TITLE"),
+                            content=self.language_manager.GetText("PRISON_NOT_SET"),
+                            on_close=lambda s: self._show_prison_panel(s)
+                        )
+                        sender.send_form(result_form)
+                        return
+                    
+                    # 执行关押
+                    success = self.api_jail_player(target_player.name, duration_minutes, reason, sender.name)
+                    
+                    if success:
+                        result_content = self.language_manager.GetText("JAIL_INPUT_SUCCESS").format(
+                            target_player.name, duration_minutes, reason
+                        )
+                        # 全服广播
+                        self.server.broadcast_message(
+                            self.language_manager.GetText("JAIL_BROADCAST").format(target_player.name, reason, duration_minutes)
+                        )
+                    else:
+                        result_content = self.language_manager.GetText("JAIL_INPUT_FAILED").format(target_player.name)
+                    
+                    result_form = ActionForm(
+                        title=self.language_manager.GetText("JAIL_RESULT_PANEL_TITLE"),
+                        content=result_content,
+                        on_close=lambda s: self._show_prison_panel(s)
+                    )
+                    sender.send_form(result_form)
+                    
+                except Exception as e:
+                    self._safe_log('error', f"[ARCPrison] Jail player form submit error: {str(e)}")
+                    error_form = ActionForm(
+                        title=self.language_manager.GetText("JAIL_RESULT_PANEL_TITLE"),
+                        content=self.language_manager.GetText("PRISON_PANEL_ERROR"),
+                        on_close=lambda s: self._show_prison_panel(s)
+                    )
+                    sender.send_form(error_form)
+            
+            jail_input_panel = ModalForm(
+                title=self.language_manager.GetText("JAIL_INPUT_PANEL_TITLE"),
+                controls=[info_label, duration_input, reason_input],
+                on_close=lambda sender: self._show_jail_player_select_panel(sender),
+                on_submit=try_jail_player
+            )
+            player.send_form(jail_input_panel)
+            
+        except Exception as e:
+            self._safe_log('error', f"[ARCPrison] Show jail input panel error: {str(e)}")
+            player.send_message(self.language_manager.GetText("PRISON_PANEL_ERROR"))
+    
+    def _show_release_player_select_panel(self, player):
+        """显示选择要释放的玩家面板"""
+        try:
+            # 获取所有在监狱的玩家
+            imprisoned_players = self.db_manager.query_all(
+                "SELECT * FROM prisoners WHERE is_active = 1 ORDER BY sentence_end_time ASC"
+            )
+            
+            if not imprisoned_players:
+                # 没有在押犯人
+                no_prisoners_form = ActionForm(
+                    title=self.language_manager.GetText("RELEASE_SELECT_PANEL_TITLE"),
+                    content=self.language_manager.GetText("RELEASE_SELECT_NO_PRISONERS"),
+                    on_close=lambda sender: self._show_prison_panel(sender)
+                )
+                player.send_form(no_prisoners_form)
+                return
+            
+            # 创建释放玩家选择面板
+            release_select_panel = ActionForm(
+                title=self.language_manager.GetText("RELEASE_SELECT_PANEL_TITLE"),
+                content=self.language_manager.GetText("RELEASE_SELECT_CONTENT")
+            )
+            
+            # 为每个在押犯人添加按钮
+            for prisoner_data in imprisoned_players:
+                player_name = prisoner_data['player_name']
+                reason = prisoner_data['reason']
+                
+                # 计算剩余时间
+                current_time = datetime.datetime.now()
+                end_time = datetime.datetime.strptime(prisoner_data['sentence_end_time'], "%Y-%m-%d %H:%M:%S")
+                remaining_minutes = int((end_time - current_time).total_seconds() / 60)
+                
+                if remaining_minutes <= 0:
+                    remaining_text = self.language_manager.GetText("PRISON_PANEL_EXPIRED")
+                else:
+                    hours = remaining_minutes // 60
+                    minutes = remaining_minutes % 60
+                    if hours > 0:
+                        remaining_text = self.language_manager.GetText("PRISON_PANEL_TIME_HOURS_MINUTES").format(hours, minutes)
+                    else:
+                        remaining_text = self.language_manager.GetText("PRISON_PANEL_TIME_MINUTES").format(minutes)
+                
+                button_text = f"{player_name} - {remaining_text}"
+                
+                release_select_panel.add_button(
+                    button_text,
+                    on_click=lambda sender, prisoner=prisoner_data, remaining=remaining_text: self._show_release_confirm_panel(sender, prisoner, remaining)
+                )
+            
+            # 添加返回按钮
+            release_select_panel.add_button(
+                self.language_manager.GetText("RELEASE_SELECT_BACK_BUTTON"),
+                on_click=lambda sender: self._show_prison_panel(sender)
+            )
+            
+            player.send_form(release_select_panel)
+            
+        except Exception as e:
+            self._safe_log('error', f"[ARCPrison] Show release player select panel error: {str(e)}")
+            player.send_message(self.language_manager.GetText("PRISON_PANEL_ERROR"))
+    
+    def _show_release_confirm_panel(self, player, prisoner_data, remaining_text):
+        """显示释放确认面板"""
+        try:
+            player_name = prisoner_data['player_name']
+            reason = prisoner_data['reason']
+            
+            # 创建确认信息
+            confirm_content = self.language_manager.GetText("RELEASE_CONFIRM_INFO").format(
+                player_name, reason, remaining_text
+            )
+            
+            # 创建确认面板
+            confirm_panel = ActionForm(
+                title=self.language_manager.GetText("RELEASE_CONFIRM_PANEL_TITLE"),
+                content=confirm_content
+            )
+            
+            # 添加确认释放按钮
+            confirm_panel.add_button(
+                self.language_manager.GetText("RELEASE_CONFIRM_BUTTON"),
+                on_click=lambda sender: self._execute_release_player(sender, player_name)
+            )
+            
+            # 添加取消按钮
+            confirm_panel.add_button(
+                self.language_manager.GetText("RELEASE_CANCEL_BUTTON"),
+                on_click=lambda sender: self._show_release_player_select_panel(sender)
+            )
+            
+            player.send_form(confirm_panel)
+            
+        except Exception as e:
+            self._safe_log('error', f"[ARCPrison] Show release confirm panel error: {str(e)}")
+            player.send_message(self.language_manager.GetText("PRISON_PANEL_ERROR"))
+    
+    def _execute_release_player(self, player, player_name):
+        """执行释放玩家操作"""
+        try:
+            # 检查玩家是否还在监狱中
+            if not self.api_is_player_imprisoned(player_name):
+                result_form = ActionForm(
+                    title=self.language_manager.GetText("JAIL_RESULT_PANEL_TITLE"),
+                    content=self.language_manager.GetText("RELEASE_FAILED").format(player_name) + " (玩家已不在监狱中)",
+                    on_close=lambda sender: self._show_prison_panel(sender)
+                )
+                player.send_form(result_form)
+                return
+            
+            # 执行释放
+            success = self.api_release_player(player_name)
+            
+            if success:
+                result_content = self.language_manager.GetText("RELEASE_SUCCESS").format(player_name)
+                # 全服广播释放消息
+                self.server.broadcast_message(
+                    self.language_manager.GetText("RELEASE_BROADCAST").format(player_name)
+                )
+            else:
+                result_content = self.language_manager.GetText("RELEASE_FAILED").format(player_name)
+            
+            result_form = ActionForm(
+                title=self.language_manager.GetText("JAIL_RESULT_PANEL_TITLE"),
+                content=result_content,
+                on_close=lambda sender: self._show_prison_panel(sender)
+            )
+            player.send_form(result_form)
+            
+        except Exception as e:
+            self._safe_log('error', f"[ARCPrison] Execute release player error: {str(e)}")
+            error_form = ActionForm(
+                title=self.language_manager.GetText("JAIL_RESULT_PANEL_TITLE"),
+                content=self.language_manager.GetText("PRISON_PANEL_ERROR"),
+                on_close=lambda sender: self._show_prison_panel(sender)
+            )
+            player.send_form(error_form)
+    
+    # API 接口
+    def api_is_player_imprisoned(self, player_name: str) -> bool:
+        """
+        检查玩家是否在坐牢
+        :param player_name: 玩家名称
+        :return: 如果玩家在坐牢返回True，否则返回False
+        """
+        try:
+            # 查询玩家是否在服刑中
+            prisoner_data = self.db_manager.query_one(
+                "SELECT * FROM prisoners WHERE player_name = ? AND is_active = 1", 
+                (player_name,)
+            )
+            
+            if not prisoner_data:
+                return False
+            
+            # 检查刑期是否已结束
+            end_time = datetime.datetime.strptime(prisoner_data['sentence_end_time'], "%Y-%m-%d %H:%M:%S")
+            current_time = datetime.datetime.now()
+            
+            if current_time >= end_time:
+                # 刑期已结束，自动释放
+                self._release_player(player_name)
+                return False
+            
+            return True
+            
+        except Exception as e:
+            self._safe_log('error', f"[ARCPrison] Check imprisoned status error: {str(e)}")
+            return False
+    
+    def api_get_player_prison_info(self, player_name: str) -> dict:
+        """
+        获取玩家坐牢信息
+        :param player_name: 玩家名称
+        :return: 坐牢信息字典，如果不在坐牢返回None
+        """
+        try:
+            if not self.api_is_player_imprisoned(player_name):
+                return None
+                
+            prisoner_data = self.db_manager.query_one(
+                "SELECT * FROM prisoners WHERE player_name = ? AND is_active = 1", 
+                (player_name,)
+            )
+            
+            if prisoner_data:
+                end_time = datetime.datetime.strptime(prisoner_data['sentence_end_time'], "%Y-%m-%d %H:%M:%S")
+                current_time = datetime.datetime.now()
+                remaining_minutes = int((end_time - current_time).total_seconds() / 60)
+                
+                return {
+                    'player_name': prisoner_data['player_name'],
+                    'prison_time': prisoner_data['prison_time'],
+                    'sentence_duration': prisoner_data['sentence_duration'],
+                    'sentence_end_time': prisoner_data['sentence_end_time'],
+                    'remaining_minutes': max(0, remaining_minutes),
+                    'reason': prisoner_data['reason'],
+                    'jailed_by': prisoner_data['jailed_by']
+                }
+            
+            return None
+            
+        except Exception as e:
+            self._safe_log('error', f"[ARCPrison] Get prison info error: {str(e)}")
+            return None
+    
+    def api_jail_player(self, player_name: str, duration_minutes: int, reason: str, jailed_by: str) -> bool:
+        """
+        将玩家关进监狱
+        :param player_name: 玩家名称
+        :param duration_minutes: 坐牢时长（分钟）
+        :param reason: 入狱原因
+        :param jailed_by: 执行者
+        :return: 是否成功
+        """
+        try:
+            # 检查玩家是否已经在坐牢
+            if self.api_is_player_imprisoned(player_name):
+                self._safe_log('warning', f"[ARCPrison] Player {player_name} is already imprisoned")
+                return False
+            
+            # 获取玩家UUID（这里需要实现获取UUID的方法）
+            player_uuid = self._get_player_uuid(player_name)
+            if not player_uuid:
+                self._safe_log('error', f"[ARCPrison] Cannot find UUID for player {player_name}")
+                return False
+            
+            current_time = datetime.datetime.now()
+            end_time = current_time + datetime.timedelta(minutes=duration_minutes)
+            
+            prisoner_data = {
+                'player_name': player_name,
+                'player_uuid': player_uuid,
+                'prison_time': current_time.strftime("%Y-%m-%d %H:%M:%S"),
+                'sentence_duration': duration_minutes,
+                'sentence_end_time': end_time.strftime("%Y-%m-%d %H:%M:%S"),
+                'reason': reason,
+                'jailed_by': jailed_by,
+                'is_active': 1
+            }
+            
+            # 先清除旧的坐牢记录（如果存在）
+            self.db_manager.delete(
+                table='prisoners',
+                where='player_name = ?',
+                params=(player_name,)
+            )
+            
+            # 插入新的坐牢记录
+            if self.db_manager.insert("prisoners", prisoner_data):
+                self._safe_log('info', f"[ARCPrison] Player {player_name} jailed for {duration_minutes} minutes by {jailed_by}. Reason: {reason}")
+                
+                # 如果玩家在线，传送到监狱并发送消息
+                self._teleport_player_to_prison(player_name)
+                
+                return True
+            else:
+                self._safe_log('error', f"[ARCPrison] Failed to jail player {player_name}")
+                return False
+                
+        except Exception as e:
+            self._safe_log('error', f"[ARCPrison] Jail player error: {str(e)}")
+            return False
+    
+    def api_release_player(self, player_name: str) -> bool:
+        """
+        手动释放玩家（API接口）
+        :param player_name: 玩家名称
+        :return: 是否成功
+        """
+        if not self.api_is_player_imprisoned(player_name):
+            return False
+        
+        return self._release_player(player_name)
+    
+    def api_get_all_imprisoned_players(self) -> list:
+        """
+        获取当前所有坐牢玩家的信息
+        :return: 包含所有在押犯人信息的列表，每个元素是包含详细信息的字典
+        """
+        try:
+            # 获取所有在监狱的玩家
+            imprisoned_players = self.db_manager.query_all(
+                "SELECT * FROM prisoners WHERE is_active = 1 ORDER BY sentence_end_time ASC"
+            )
+            
+            if not imprisoned_players:
+                return []
+            
+            result = []
+            current_time = datetime.datetime.now()
+            
+            for prisoner_data in imprisoned_players:
+                try:
+                    end_time = datetime.datetime.strptime(prisoner_data['sentence_end_time'], "%Y-%m-%d %H:%M:%S")
+                    remaining_minutes = int((end_time - current_time).total_seconds() / 60)
+                    
+                    # 如果刑期已结束，自动释放并跳过
+                    if remaining_minutes <= 0:
+                        self._release_player(prisoner_data['player_name'])
+                        continue
+                    
+                    # 构建玩家信息
+                    player_info = {
+                        'player_name': prisoner_data['player_name'],
+                        'player_uuid': prisoner_data['player_uuid'],
+                        'prison_time': prisoner_data['prison_time'],
+                        'sentence_duration': prisoner_data['sentence_duration'],
+                        'sentence_end_time': prisoner_data['sentence_end_time'],
+                        'remaining_minutes': remaining_minutes,
+                        'remaining_hours': remaining_minutes // 60,
+                        'remaining_minutes_mod': remaining_minutes % 60,
+                        'reason': prisoner_data['reason'],
+                        'jailed_by': prisoner_data['jailed_by'],
+                        'is_online': self.server.get_player(prisoner_data['player_name']) is not None
+                    }
+                    
+                    result.append(player_info)
+                    
+                except Exception as e:
+                    self._safe_log('error', f"[ARCPrison] Error processing prisoner data for {prisoner_data.get('player_name', 'Unknown')}: {str(e)}")
+                    continue
+            
+            return result
+            
+        except Exception as e:
+            self._safe_log('error', f"[ARCPrison] Get all imprisoned players error: {str(e)}")
+            return []
+    
+    # 辅助方法
+    def _release_player(self, player_name: str) -> bool:
+        """
+        释放玩家（内部方法）
+        :param player_name: 玩家名称
+        :return: 是否成功
+        """
+        try:
+            # 直接删除坐牢记录
+            success = self.db_manager.delete(
+                table='prisoners',
+                where='player_name = ? AND is_active = 1',
+                params=(player_name,)
+            )
+            
+            if success:
+                self._safe_log('info', f"[ARCPrison] Player {player_name} has been released and prison record deleted")
+                
+                # 如果玩家在线，传送到出狱点并发送释放消息
+                online_player = self.server.get_player(player_name)
+                if online_player is not None:
+                    # 先尝试传送到出狱点，如果没有设置出狱点则只发送消息
+                    if not self._teleport_player_to_release_point(player_name):
+                        online_player.send_message(self.language_manager.GetText("PLAYER_RELEASED"))
+                
+            return success
+            
+        except Exception as e:
+            self._safe_log('error', f"[ARCPrison] Release player error: {str(e)}")
+            return False
+    
+    @staticmethod
+    def generate_tp_command_to_position(player_name: str, position: tuple, dimension: str = 'overworld'):
+        """
+        生成传送命令
+        :param player_name: 玩家名称
+        :param position: 位置元组 (x, y, z)
+        :param dimension: 维度名称
+        :return: 传送命令字符串
+        """
+        formatted_name = f'"{player_name}"' if ' ' in player_name else player_name
+        formatted_dimension = ARCPrisonPlugin.format_dimension_name(dimension)
+        return f'execute in {formatted_dimension} run tp {formatted_name} {" ".join([str(int(_)) for _ in position])}'
+    
+    @staticmethod
+    def format_dimension_name(dimension: str) -> str:
+        """
+        将完整的维度名称转换为execute命令所需的格式
+        :param dimension: 完整维度名称 (如 'minecraft:overworld')
+        :return: 简化的维度名称 (如 'overworld')
+        """
+        # 明确的维度名称映射，确保正确处理
+        dimension_mapping = {
+            # 标准Minecraft格式
+            'minecraft:overworld': 'overworld',
+            'minecraft:the_nether': 'the_nether', 
+            'minecraft:the_end': 'the_end',
+            # EndStone可能的格式
+            'Overworld': 'overworld',
+            'TheNether': 'the_nether',
+            'TheEnd': 'the_end',
+            # 其他可能的格式
+            'overworld': 'overworld',
+            'the_nether': 'the_nether',
+            'the_end': 'the_end',
+            'nether': 'the_nether',
+            'end': 'the_end'
+        }
+        
+        # 如果在映射表中，直接返回映射的值
+        if dimension in dimension_mapping:
+            return dimension_mapping[dimension]
+        
+        # 否则使用通用的处理方式（去掉命名空间前缀）
+        if ':' in dimension:
+            return dimension.split(':')[1]
+        return dimension
+    
+    def _get_player_uuid(self, player_name: str) -> str:
+        """
+        获取玩家UUID（需要根据实际情况实现）
+        :param player_name: 玩家名称
+        :return: 玩家UUID
+        """
+        # 如果玩家在线，直接获取UUID
+        online_player = self.server.get_player(player_name)
+        if online_player is not None:
+            return str(online_player.unique_id)
+        
+        # 如果玩家不在线，返回玩家名作为临时UUID
+        # 实际项目中可能需要从其他地方获取或存储UUID
+        return f"offline_{player_name}"
+    
+    def _teleport_player_to_prison(self, player_name: str) -> bool:
+        """
+        将玩家传送到监狱
+        :param player_name: 玩家名称
+        :return: 是否成功
+        """
+        try:
+            # 获取监狱位置
+            prison_pos = self.db_manager.query_one("SELECT * FROM prison_positions ORDER BY id DESC LIMIT 1")
+            if not prison_pos:
+                self._safe_log('warning', "[ARCPrison] No prison position set")
+                return False
+            
+            # 如果玩家在线，传送到监狱
+            online_player = self.server.get_player(player_name)
+            if online_player is not None:
+                # 生成传送命令
+                position = (prison_pos['prison_x'], prison_pos['prison_y'], prison_pos['prison_z'])
+                tp_command = self.generate_tp_command_to_position(player_name, position, prison_pos['prison_dimension'])
+                
+                # 执行传送命令
+                self.server.dispatch_command(self.server.command_sender, tp_command)
+                
+                prison_info = self.api_get_player_prison_info(player_name)
+                reason = prison_info['reason'] if prison_info else self.language_manager.GetText("UNKNOWN_REASON")
+                online_player.send_message(self.language_manager.GetText("JAILED_MESSAGE").format(reason))
+                self._safe_log('info', f"[ARCPrison] Player {player_name} teleported to prison at ({prison_pos['prison_x']:.2f}, {prison_pos['prison_y']:.2f}, {prison_pos['prison_z']:.2f}) using command: {tp_command}")
+                return True
+            
+            return False
+            
+        except Exception as e:
+            self._safe_log('error', f"[ARCPrison] Teleport to prison error: {str(e)}")
+            return False
+    
+    def _teleport_player_to_release_point(self, player_name: str) -> bool:
+        """
+        将玩家传送到出狱点
+        :param player_name: 玩家名称
+        :return: 是否成功
+        """
+        try:
+            # 获取出狱位置
+            prison_config = self.db_manager.query_one("SELECT * FROM prison_positions ORDER BY id DESC LIMIT 1")
+            if not prison_config or not prison_config.get('release_x'):
+                self._safe_log('warning', "[ARCPrison] No release position set")
+                return False
+            
+            # 如果玩家在线，传送到出狱点
+            online_player = self.server.get_player(player_name)
+            if online_player is not None:
+                # 生成传送命令
+                position = (prison_config['release_x'], prison_config['release_y'], prison_config['release_z'])
+                tp_command = self.generate_tp_command_to_position(player_name, position, prison_config['release_dimension'])
+                
+                # 执行传送命令
+                self.server.dispatch_command(self.server.command_sender, tp_command)
+                
+                online_player.send_message(self.language_manager.GetText("RELEASED_TELEPORTED"))
+                self._safe_log('info', f"[ARCPrison] Player {player_name} teleported to release point at ({prison_config['release_x']:.2f}, {prison_config['release_y']:.2f}, {prison_config['release_z']:.2f}) using command: {tp_command}")
+                return True
+            
+            return False
+            
+        except Exception as e:
+            self._safe_log('error', f"[ARCPrison] Teleport to release point error: {str(e)}")
+            return False
+    
+    def _calculate_manhattan_distance(self, pos1, pos2):
+        """计算曼哈顿距离"""
+        x1, y1, z1 = pos1
+        x2, y2, z2 = pos2
+        return abs(x1 - x2) + abs(y1 - y2) + abs(z1 - z2)
+    
