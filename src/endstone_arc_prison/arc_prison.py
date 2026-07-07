@@ -1,20 +1,36 @@
 import datetime
 import os
 import json
+from pathlib import Path
 
+from endstone import GameMode
 from endstone.command import Command, CommandSender
-from endstone.event import EventPriority, ServerLoadEvent, event_handler, BlockBreakEvent, BlockPlaceEvent, PlayerInteractEvent, PlayerCommandEvent
+from endstone.event import (
+    event_handler,
+    BlockBreakEvent,
+    BlockPlaceEvent,
+    PlayerInteractEvent,
+    PlayerCommandEvent,
+    PlayerJoinEvent,
+    PlayerGameModeChangeEvent,
+)
 from endstone.plugin import Plugin
 from endstone.form import ActionForm, ModalForm, Label, TextInput
 
 from .DatabaseManager import DatabaseManager
 from .LanguageManager import LanguageManager
+from .SettingManager import SettingManager
 
 
 class ARCPrisonPlugin(Plugin):
     prefix = "ARCPrisonPlugin"
     api_version = "0.10"
     load = "POSTWORLD"
+
+    # 无期徒刑标记：sentence_duration = -1
+    LIFE_SENTENCE_DURATION = -1
+    LIFE_SENTENCE_END_TIME = "9999-12-31 23:59:59"
+    LIFE_DURATION_ALIASES = {"-1", "life", "forever", "permanent", "无期", "无限", "无期徒刑"}
 
     commands = {
         "prison": {
@@ -27,7 +43,7 @@ class ARCPrisonPlugin(Plugin):
             "usages": ["/setprisonpos [prison|release]"]
         },
         "jail": {
-            "description": "Jail a player for specified time, op only.",
+            "description": "Jail a player for specified time (-1 = life sentence), op only.",
             "usages": ["/jail [PlayerName: string] [Minutes: int] [Reason: string]"]
         }
     }
@@ -63,6 +79,9 @@ class ARCPrisonPlugin(Plugin):
         
         # 初始化语言管理器
         self.language_manager = LanguageManager("CN")
+
+        # 初始化配置（新玩家默认坐牢等）
+        self._init_settings()
         
         # 初始化数据库管理器
         db_path = os.path.join("plugins", "ARCPrison", "prison.db")
@@ -132,10 +151,11 @@ class ARCPrisonPlugin(Plugin):
             "player_name": "TEXT NOT NULL UNIQUE",
             "player_uuid": "TEXT NOT NULL",
             "prison_time": "TEXT NOT NULL",  # 入狱时间
-            "sentence_duration": "INTEGER NOT NULL",  # 坐牢期限（分钟）
+            "sentence_duration": "INTEGER NOT NULL",  # 坐牢期限（分钟），-1 表示无期徒刑
             "sentence_end_time": "TEXT NOT NULL",  # 刑期结束时间
             "reason": "TEXT NOT NULL",  # 入狱原因
             "jailed_by": "TEXT NOT NULL",  # 执行者
+            "previous_permission": "TEXT",  # 入狱前的 Bedrock 权限等级
             "is_active": "INTEGER NOT NULL DEFAULT 1"  # 是否处于服刑状态 (0: 已释放, 1: 服刑中)
         }
         
@@ -143,7 +163,232 @@ class ARCPrisonPlugin(Plugin):
             self._safe_log('info', "[ARCPrison] Prisoners table created successfully")
         else:
             self._safe_log('error', "[ARCPrison] Failed to create prisoners table")
-    
+
+        self._ensure_column("prisoners", "previous_permission", "TEXT")
+
+        # 已知玩家表（用于判断是否为新玩家）
+        known_player_fields = {
+            "id": "INTEGER PRIMARY KEY AUTOINCREMENT",
+            "player_name": "TEXT NOT NULL",
+            "player_uuid": "TEXT NOT NULL UNIQUE",
+            "first_join_time": "TEXT NOT NULL"
+        }
+        if self.db_manager.create_table("known_players", known_player_fields):
+            self._safe_log('info', "[ARCPrison] Known players table created successfully")
+        else:
+            self._safe_log('error', "[ARCPrison] Failed to create known players table")
+
+    def _init_settings(self) -> None:
+        """初始化默认配置项"""
+        self.setting_manager = SettingManager()
+        defaults = {
+            "NEW_PLAYER_AUTO_JAIL": "true",
+            "NEW_PLAYER_JAIL_DURATION": "-1",
+            "NEW_PLAYER_JAIL_REASON": "请阅读游戏守则，等待管理员审核放行",
+        }
+        for key, default_value in defaults.items():
+            current = SettingManager.setting_dict.get(key)
+            if not current:
+                self.setting_manager.SetSetting(key, default_value)
+
+    def _ensure_column(self, table: str, column: str, definition: str) -> None:
+        """为已有表补充缺失字段"""
+        try:
+            columns = self.db_manager.query_all(f"PRAGMA table_info({table})")
+            existing = {col["name"] for col in columns}
+            if column not in existing:
+                self.db_manager.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+                self._safe_log('info', f"[ARCPrison] Added column {column} to {table}")
+        except Exception as e:
+            self._safe_log('error', f"[ARCPrison] Ensure column error: {str(e)}")
+
+    def _is_setting_enabled(self, key: str) -> bool:
+        value = self.setting_manager.GetSetting(key)
+        return value is not None and value.lower() in ("true", "1", "yes", "on")
+
+    def _is_life_sentence(self, duration_minutes: int) -> bool:
+        return duration_minutes == self.LIFE_SENTENCE_DURATION
+
+    def _parse_jail_duration(self, value) -> int | None:
+        """解析坐牢时长，返回分钟数；-1 为无期徒刑；无效返回 None"""
+        if value is None:
+            return None
+        text = str(value).strip().lower()
+        if text in self.LIFE_DURATION_ALIASES:
+            return self.LIFE_SENTENCE_DURATION
+        try:
+            minutes = int(text)
+            if minutes == self.LIFE_SENTENCE_DURATION or minutes > 0:
+                return minutes
+        except (TypeError, ValueError):
+            pass
+        return None
+
+    def _format_remaining_text(self, prisoner_data: dict) -> str:
+        """格式化剩余刑期显示文本"""
+        if self._is_life_sentence(prisoner_data.get("sentence_duration", 0)):
+            return self.language_manager.GetText("PRISON_PANEL_LIFE_SENTENCE")
+
+        end_time = datetime.datetime.strptime(prisoner_data["sentence_end_time"], "%Y-%m-%d %H:%M:%S")
+        remaining_minutes = int((end_time - datetime.datetime.now()).total_seconds() / 60)
+        if remaining_minutes <= 0:
+            return self.language_manager.GetText("PRISON_PANEL_EXPIRED")
+
+        hours = remaining_minutes // 60
+        minutes = remaining_minutes % 60
+        if hours > 0:
+            return self.language_manager.GetText("PRISON_PANEL_TIME_HOURS_MINUTES").format(hours, minutes)
+        return self.language_manager.GetText("PRISON_PANEL_TIME_MINUTES").format(minutes)
+
+    def _is_known_player(self, player_uuid: str) -> bool:
+        record = self.db_manager.query_one(
+            "SELECT id FROM known_players WHERE player_uuid = ?",
+            (player_uuid,)
+        )
+        return record is not None
+
+    def _mark_player_known(self, player) -> None:
+        player_uuid = str(player.unique_id)
+        if self._is_known_player(player_uuid):
+            return
+        self.db_manager.insert("known_players", {
+            "player_name": player.name,
+            "player_uuid": player_uuid,
+            "first_join_time": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        })
+
+    def _get_player_bedrock_permission(self, player) -> str:
+        """读取玩家当前 Bedrock 权限等级，默认 member"""
+        xuid = getattr(player, "xuid", None)
+        if not xuid:
+            return "member"
+        try:
+            permissions_path = Path("permissions.json")
+            if not permissions_path.exists():
+                return "member"
+            with permissions_path.open("r", encoding="utf-8") as f:
+                content = f.read().strip()
+                if not content:
+                    return "member"
+                permissions = json.loads(content)
+            for entry in permissions:
+                if str(entry.get("xuid")) == str(xuid):
+                    return entry.get("permission", "member")
+        except Exception as e:
+            self._safe_log('error', f"[ARCPrison] Get bedrock permission error: {str(e)}")
+        return "member"
+
+    def _set_player_bedrock_permission(self, player, permission_level: str) -> bool:
+        """通过 permissions.json 设置 Bedrock 权限（visitor/member/operator）"""
+        try:
+            xuid = getattr(player, "xuid", None)
+            if not xuid:
+                self._safe_log('warning', f"[ARCPrison] No xuid for {player.name}, skip permission change")
+                return False
+
+            permissions_path = Path("permissions.json")
+            permissions = []
+            if permissions_path.exists():
+                with permissions_path.open("r", encoding="utf-8") as f:
+                    content = f.read().strip()
+                    if content:
+                        permissions = json.loads(content)
+
+            found = False
+            for entry in permissions:
+                if str(entry.get("xuid")) == str(xuid):
+                    entry["permission"] = permission_level
+                    found = True
+                    break
+            if not found:
+                permissions.append({"permission": permission_level, "xuid": str(xuid)})
+
+            with permissions_path.open("w", encoding="utf-8") as f:
+                json.dump(permissions, f, indent=4)
+
+            self.server.dispatch_command(self.server.command_sender, "permission reload")
+            self._safe_log('info', f"[ARCPrison] Set {player.name} permission to {permission_level}")
+            return True
+        except Exception as e:
+            self._safe_log('error', f"[ARCPrison] Set bedrock permission error: {str(e)}")
+            return False
+
+    def _apply_prisoner_restrictions(self, player) -> None:
+        """对坐牢玩家施加冒险模式与游客权限"""
+        try:
+            player.game_mode = GameMode.ADVENTURE
+        except Exception as e:
+            self._safe_log('error', f"[ARCPrison] Set adventure mode error: {str(e)}")
+        self._set_player_bedrock_permission(player, "visitor")
+
+    def _remove_prisoner_restrictions(self, player, previous_permission: str = "member") -> None:
+        """释放时恢复生存模式与原权限"""
+        try:
+            player.game_mode = GameMode.SURVIVAL
+        except Exception as e:
+            self._safe_log('error', f"[ARCPrison] Restore survival mode error: {str(e)}")
+        restore_level = previous_permission if previous_permission in ("visitor", "member", "operator") else "member"
+        # 释放后至少恢复为 member，避免仍停留在 visitor
+        if restore_level == "visitor":
+            restore_level = "member"
+        self._set_player_bedrock_permission(player, restore_level)
+
+    def _handle_player_join_delayed(self, player_name: str) -> None:
+        """玩家加入后的延迟处理：新玩家入狱 / 在押玩家重新施加限制"""
+        try:
+            player = self.server.get_player(player_name)
+            if player is None:
+                return
+
+            if self.api_is_player_imprisoned(player.name):
+                self._apply_prisoner_restrictions(player)
+                self._teleport_player_to_prison(player.name)
+                self._mark_player_known(player)
+                return
+
+            if player.is_op:
+                self._mark_player_known(player)
+                return
+
+            player_uuid = str(player.unique_id)
+            is_new = not self._is_known_player(player_uuid)
+            if not is_new:
+                return
+
+            # 未开启新玩家默认坐牢时，仅登记为已知玩家
+            if not self._is_setting_enabled("NEW_PLAYER_AUTO_JAIL"):
+                self._mark_player_known(player)
+                return
+
+            prison_pos = self.db_manager.query_one("SELECT * FROM prison_positions ORDER BY id DESC LIMIT 1")
+            if not prison_pos:
+                # 监狱未设置时不登记，待设置后下次进服再自动入狱
+                self._safe_log('warning', "[ARCPrison] New player auto jail skipped: prison position not set")
+                return
+
+            duration = self._parse_jail_duration(
+                self.setting_manager.GetSetting("NEW_PLAYER_JAIL_DURATION")
+            )
+            if duration is None:
+                duration = self.LIFE_SENTENCE_DURATION
+
+            reason = self.setting_manager.GetSetting("NEW_PLAYER_JAIL_REASON")
+            if not reason:
+                reason = self.language_manager.GetText("NEW_PLAYER_DEFAULT_REASON")
+
+            if self.api_jail_player(player.name, duration, reason, "System"):
+                self._mark_player_known(player)
+                if self._is_life_sentence(duration):
+                    self.server.broadcast_message(
+                        self.language_manager.GetText("NEW_PLAYER_JAILED_BROADCAST_LIFE").format(player.name)
+                    )
+                else:
+                    self.server.broadcast_message(
+                        self.language_manager.GetText("NEW_PLAYER_JAILED_BROADCAST").format(player.name, duration)
+                    )
+        except Exception as e:
+            self._safe_log('error', f"[ARCPrison] Handle player join error: {str(e)}")
+
     # 事件监听器 - 拦截坐牢玩家的操作
     @event_handler
     def on_block_break(self, event: BlockBreakEvent):
@@ -188,7 +433,31 @@ class ARCPrisonPlugin(Plugin):
             event.is_cancelled = True
             event.player.send_message(self.language_manager.GetText("PRISONER_CANNOT_USE_COMMANDS"))
             self._safe_log('info', f"[ARCPrison] Prevented imprisoned player {event.player.name} from using command: {event.command}")
-    
+
+    @event_handler
+    def on_player_game_mode_change(self, event: PlayerGameModeChangeEvent):
+        """强制坐牢玩家保持冒险模式"""
+        if event.player.is_op:
+            return
+
+        if self.api_is_player_imprisoned(event.player.name) and event.new_game_mode != GameMode.ADVENTURE:
+            event.is_cancelled = True
+            event.player.send_message(self.language_manager.GetText("PRISONER_CANNOT_CHANGE_GAMEMODE"))
+
+    @event_handler
+    def on_player_join(self, event: PlayerJoinEvent):
+        """玩家加入：新玩家默认入狱，在押玩家重新施加限制"""
+        player_name = event.player.name
+        try:
+            self.server.scheduler.run_task(
+                plugin=self,
+                task=lambda: self._handle_player_join_delayed(player_name),
+                delay=20,
+            )
+        except Exception as e:
+            self._safe_log('error', f"[ARCPrison] Schedule join handler error: {str(e)}")
+            self._handle_player_join_delayed(player_name)
+
     # 主要功能
     # 监狱监控系统
     def _start_prison_monitor_timer(self):
@@ -226,16 +495,22 @@ class ARCPrisonPlugin(Plugin):
             for prisoner in imprisoned_players:
                 player_name = prisoner['player_name']
                 
-                # 检查刑期是否结束
-                end_time = datetime.datetime.strptime(prisoner['sentence_end_time'], "%Y-%m-%d %H:%M:%S")
-                if current_time >= end_time:
-                    # 自动释放
-                    self._release_player(player_name)
-                    continue
+                # 无期徒刑不自动释放
+                if not self._is_life_sentence(prisoner['sentence_duration']):
+                    end_time = datetime.datetime.strptime(prisoner['sentence_end_time'], "%Y-%m-%d %H:%M:%S")
+                    if current_time >= end_time:
+                        self._release_player(player_name)
+                        continue
                 
                 # 检查玩家是否在线且距离监狱位置
                 online_player = self.server.get_player(player_name)
                 if online_player is not None:
+                    # 强制保持冒险模式
+                    try:
+                        if online_player.game_mode != GameMode.ADVENTURE:
+                            online_player.game_mode = GameMode.ADVENTURE
+                    except Exception:
+                        pass
                     self._check_prisoner_location(online_player, prison_pos)
                     
         except Exception as e:
@@ -373,13 +648,9 @@ class ARCPrisonPlugin(Plugin):
             return True
         
         player_name = args[0]
-        try:
-            duration_minutes = int(args[1])
-            if duration_minutes <= 0:
-                sender.send_message(self.language_manager.GetText("TIME_MUST_POSITIVE"))
-                return True
-        except ValueError:
-            sender.send_message(self.language_manager.GetText("TIME_MUST_NUMBER"))
+        duration_minutes = self._parse_jail_duration(args[1])
+        if duration_minutes is None:
+            sender.send_message(self.language_manager.GetText("TIME_MUST_POSITIVE"))
             return True
         
         # 获取原因（可选）
@@ -398,11 +669,18 @@ class ARCPrisonPlugin(Plugin):
         
         # 关入监狱
         if self.api_jail_player(player_name, duration_minutes, reason, executor_name):
-            sender.send_message(self.language_manager.GetText("JAIL_SUCCESS").format(player_name, duration_minutes))
-            sender.send_message(self.language_manager.GetText("JAIL_REASON").format(reason))
-            
-            # 如果玩家在线，通知其他在线玩家
-            self.server.broadcast_message(self.language_manager.GetText("JAIL_BROADCAST").format(player_name, reason, duration_minutes))
+            if self._is_life_sentence(duration_minutes):
+                sender.send_message(self.language_manager.GetText("JAIL_SUCCESS_LIFE").format(player_name))
+                sender.send_message(self.language_manager.GetText("JAIL_REASON").format(reason))
+                self.server.broadcast_message(
+                    self.language_manager.GetText("JAIL_BROADCAST_LIFE").format(player_name, reason)
+                )
+            else:
+                sender.send_message(self.language_manager.GetText("JAIL_SUCCESS").format(player_name, duration_minutes))
+                sender.send_message(self.language_manager.GetText("JAIL_REASON").format(reason))
+                self.server.broadcast_message(
+                    self.language_manager.GetText("JAIL_BROADCAST").format(player_name, reason, duration_minutes)
+                )
         else:
             sender.send_message(self.language_manager.GetText("JAIL_FAILED").format(player_name))
         
@@ -422,25 +700,10 @@ class ARCPrisonPlugin(Plugin):
                 content = self.language_manager.GetText("PRISON_PANEL_NO_PRISONERS")
             else:
                 prisoner_list = []
-                current_time = datetime.datetime.now()
-                
                 for prisoner in imprisoned_players:
-                    end_time = datetime.datetime.strptime(prisoner['sentence_end_time'], "%Y-%m-%d %H:%M:%S")
-                    remaining_minutes = int((end_time - current_time).total_seconds() / 60)
-                    
-                    if remaining_minutes <= 0:
-                        remaining_text = self.language_manager.GetText("PRISON_PANEL_EXPIRED")
-                    else:
-                        hours = remaining_minutes // 60
-                        minutes = remaining_minutes % 60
-                        if hours > 0:
-                            remaining_text = self.language_manager.GetText("PRISON_PANEL_TIME_HOURS_MINUTES").format(hours, minutes)
-                        else:
-                            remaining_text = self.language_manager.GetText("PRISON_PANEL_TIME_MINUTES").format(minutes)
-                    
                     prisoner_info = self.language_manager.GetText("PRISON_PANEL_PRISONER_INFO").format(
                         prisoner['player_name'],
-                        remaining_text,
+                        self._format_remaining_text(prisoner),
                         prisoner['reason']
                     )
                     prisoner_list.append(prisoner_info)
@@ -532,11 +795,11 @@ class ARCPrisonPlugin(Plugin):
                 text=self.language_manager.GetText("JAIL_INPUT_INFO_LABEL").format(target_player.name)
             )
             
-            # 坐牢时长输入
+            # 坐牢时长输入（-1 为无期徒刑）
             duration_input = TextInput(
                 label=self.language_manager.GetText("JAIL_INPUT_DURATION_LABEL"),
                 placeholder=self.language_manager.GetText("JAIL_INPUT_DURATION_PLACEHOLDER"),
-                default_value="30"
+                default_value="-1"
             )
             
             # 坐牢原因输入
@@ -552,12 +815,9 @@ class ARCPrisonPlugin(Plugin):
                     duration_str = data[1]  # 时长输入
                     reason = data[2] if data[2].strip() else self.language_manager.GetText("NO_REASON_SPECIFIED")  # 原因输入
                     
-                    # 验证时长
-                    try:
-                        duration_minutes = int(duration_str)
-                        if duration_minutes <= 0:
-                            raise ValueError("Duration must be positive")
-                    except ValueError:
+                    # 验证时长（支持 -1 / life / 无期 等无期徒刑写法）
+                    duration_minutes = self._parse_jail_duration(duration_str)
+                    if duration_minutes is None:
                         result_form = ActionForm(
                             title=self.language_manager.GetText("JAIL_RESULT_PANEL_TITLE"),
                             content=self.language_manager.GetText("JAIL_INPUT_INVALID_DURATION"),
@@ -581,13 +841,24 @@ class ARCPrisonPlugin(Plugin):
                     success = self.api_jail_player(target_player.name, duration_minutes, reason, sender.name)
                     
                     if success:
-                        result_content = self.language_manager.GetText("JAIL_INPUT_SUCCESS").format(
-                            target_player.name, duration_minutes, reason
-                        )
-                        # 全服广播
-                        self.server.broadcast_message(
-                            self.language_manager.GetText("JAIL_BROADCAST").format(target_player.name, reason, duration_minutes)
-                        )
+                        if self._is_life_sentence(duration_minutes):
+                            result_content = self.language_manager.GetText("JAIL_INPUT_SUCCESS_LIFE").format(
+                                target_player.name, reason
+                            )
+                            self.server.broadcast_message(
+                                self.language_manager.GetText("JAIL_BROADCAST_LIFE").format(
+                                    target_player.name, reason
+                                )
+                            )
+                        else:
+                            result_content = self.language_manager.GetText("JAIL_INPUT_SUCCESS").format(
+                                target_player.name, duration_minutes, reason
+                            )
+                            self.server.broadcast_message(
+                                self.language_manager.GetText("JAIL_BROADCAST").format(
+                                    target_player.name, reason, duration_minutes
+                                )
+                            )
                     else:
                         result_content = self.language_manager.GetText("JAIL_INPUT_FAILED").format(target_player.name)
                     
@@ -646,23 +917,7 @@ class ARCPrisonPlugin(Plugin):
             # 为每个在押犯人添加按钮
             for prisoner_data in imprisoned_players:
                 player_name = prisoner_data['player_name']
-                reason = prisoner_data['reason']
-                
-                # 计算剩余时间
-                current_time = datetime.datetime.now()
-                end_time = datetime.datetime.strptime(prisoner_data['sentence_end_time'], "%Y-%m-%d %H:%M:%S")
-                remaining_minutes = int((end_time - current_time).total_seconds() / 60)
-                
-                if remaining_minutes <= 0:
-                    remaining_text = self.language_manager.GetText("PRISON_PANEL_EXPIRED")
-                else:
-                    hours = remaining_minutes // 60
-                    minutes = remaining_minutes % 60
-                    if hours > 0:
-                        remaining_text = self.language_manager.GetText("PRISON_PANEL_TIME_HOURS_MINUTES").format(hours, minutes)
-                    else:
-                        remaining_text = self.language_manager.GetText("PRISON_PANEL_TIME_MINUTES").format(minutes)
-                
+                remaining_text = self._format_remaining_text(prisoner_data)
                 button_text = f"{player_name} - {remaining_text}"
                 
                 release_select_panel.add_button(
@@ -774,6 +1029,10 @@ class ARCPrisonPlugin(Plugin):
             
             if not prisoner_data:
                 return False
+
+            # 无期徒刑永不自动释放
+            if self._is_life_sentence(prisoner_data['sentence_duration']):
+                return True
             
             # 检查刑期是否已结束
             end_time = datetime.datetime.strptime(prisoner_data['sentence_end_time'], "%Y-%m-%d %H:%M:%S")
@@ -806,16 +1065,20 @@ class ARCPrisonPlugin(Plugin):
             )
             
             if prisoner_data:
-                end_time = datetime.datetime.strptime(prisoner_data['sentence_end_time'], "%Y-%m-%d %H:%M:%S")
-                current_time = datetime.datetime.now()
-                remaining_minutes = int((end_time - current_time).total_seconds() / 60)
+                is_life = self._is_life_sentence(prisoner_data['sentence_duration'])
+                if is_life:
+                    remaining_minutes = -1
+                else:
+                    end_time = datetime.datetime.strptime(prisoner_data['sentence_end_time'], "%Y-%m-%d %H:%M:%S")
+                    remaining_minutes = max(0, int((end_time - datetime.datetime.now()).total_seconds() / 60))
                 
                 return {
                     'player_name': prisoner_data['player_name'],
                     'prison_time': prisoner_data['prison_time'],
                     'sentence_duration': prisoner_data['sentence_duration'],
                     'sentence_end_time': prisoner_data['sentence_end_time'],
-                    'remaining_minutes': max(0, remaining_minutes),
+                    'remaining_minutes': remaining_minutes,
+                    'is_life_sentence': is_life,
                     'reason': prisoner_data['reason'],
                     'jailed_by': prisoner_data['jailed_by']
                 }
@@ -830,7 +1093,7 @@ class ARCPrisonPlugin(Plugin):
         """
         将玩家关进监狱
         :param player_name: 玩家名称
-        :param duration_minutes: 坐牢时长（分钟）
+        :param duration_minutes: 坐牢时长（分钟），-1 表示无期徒刑
         :param reason: 入狱原因
         :param jailed_by: 执行者
         :return: 是否成功
@@ -846,18 +1109,32 @@ class ARCPrisonPlugin(Plugin):
             if not player_uuid:
                 self._safe_log('error', f"[ARCPrison] Cannot find UUID for player {player_name}")
                 return False
+
+            if duration_minutes != self.LIFE_SENTENCE_DURATION and duration_minutes <= 0:
+                self._safe_log('error', f"[ARCPrison] Invalid jail duration: {duration_minutes}")
+                return False
             
             current_time = datetime.datetime.now()
-            end_time = current_time + datetime.timedelta(minutes=duration_minutes)
+            if self._is_life_sentence(duration_minutes):
+                end_time_str = self.LIFE_SENTENCE_END_TIME
+            else:
+                end_time = current_time + datetime.timedelta(minutes=duration_minutes)
+                end_time_str = end_time.strftime("%Y-%m-%d %H:%M:%S")
+
+            online_player = self.server.get_player(player_name)
+            previous_permission = "member"
+            if online_player is not None:
+                previous_permission = self._get_player_bedrock_permission(online_player)
             
             prisoner_data = {
                 'player_name': player_name,
                 'player_uuid': player_uuid,
                 'prison_time': current_time.strftime("%Y-%m-%d %H:%M:%S"),
                 'sentence_duration': duration_minutes,
-                'sentence_end_time': end_time.strftime("%Y-%m-%d %H:%M:%S"),
+                'sentence_end_time': end_time_str,
                 'reason': reason,
                 'jailed_by': jailed_by,
+                'previous_permission': previous_permission,
                 'is_active': 1
             }
             
@@ -870,9 +1147,12 @@ class ARCPrisonPlugin(Plugin):
             
             # 插入新的坐牢记录
             if self.db_manager.insert("prisoners", prisoner_data):
-                self._safe_log('info', f"[ARCPrison] Player {player_name} jailed for {duration_minutes} minutes by {jailed_by}. Reason: {reason}")
+                duration_text = "life" if self._is_life_sentence(duration_minutes) else f"{duration_minutes} minutes"
+                self._safe_log('info', f"[ARCPrison] Player {player_name} jailed for {duration_text} by {jailed_by}. Reason: {reason}")
                 
-                # 如果玩家在线，传送到监狱并发送消息
+                # 如果玩家在线：冒险模式 + 游客权限 + 传送监狱
+                if online_player is not None:
+                    self._apply_prisoner_restrictions(online_player)
                 self._teleport_player_to_prison(player_name)
                 
                 return True
@@ -914,13 +1194,17 @@ class ARCPrisonPlugin(Plugin):
             
             for prisoner_data in imprisoned_players:
                 try:
-                    end_time = datetime.datetime.strptime(prisoner_data['sentence_end_time'], "%Y-%m-%d %H:%M:%S")
-                    remaining_minutes = int((end_time - current_time).total_seconds() / 60)
-                    
-                    # 如果刑期已结束，自动释放并跳过
-                    if remaining_minutes <= 0:
-                        self._release_player(prisoner_data['player_name'])
-                        continue
+                    is_life = self._is_life_sentence(prisoner_data['sentence_duration'])
+                    if is_life:
+                        remaining_minutes = -1
+                    else:
+                        end_time = datetime.datetime.strptime(prisoner_data['sentence_end_time'], "%Y-%m-%d %H:%M:%S")
+                        remaining_minutes = int((end_time - current_time).total_seconds() / 60)
+                        
+                        # 如果刑期已结束，自动释放并跳过
+                        if remaining_minutes <= 0:
+                            self._release_player(prisoner_data['player_name'])
+                            continue
                     
                     # 构建玩家信息
                     player_info = {
@@ -930,8 +1214,9 @@ class ARCPrisonPlugin(Plugin):
                         'sentence_duration': prisoner_data['sentence_duration'],
                         'sentence_end_time': prisoner_data['sentence_end_time'],
                         'remaining_minutes': remaining_minutes,
-                        'remaining_hours': remaining_minutes // 60,
-                        'remaining_minutes_mod': remaining_minutes % 60,
+                        'remaining_hours': 0 if is_life else remaining_minutes // 60,
+                        'remaining_minutes_mod': 0 if is_life else remaining_minutes % 60,
+                        'is_life_sentence': is_life,
                         'reason': prisoner_data['reason'],
                         'jailed_by': prisoner_data['jailed_by'],
                         'is_online': self.server.get_player(prisoner_data['player_name']) is not None
@@ -957,6 +1242,14 @@ class ARCPrisonPlugin(Plugin):
         :return: 是否成功
         """
         try:
+            prisoner_data = self.db_manager.query_one(
+                "SELECT * FROM prisoners WHERE player_name = ? AND is_active = 1",
+                (player_name,)
+            )
+            previous_permission = "member"
+            if prisoner_data:
+                previous_permission = prisoner_data.get("previous_permission") or "member"
+
             # 直接删除坐牢记录
             success = self.db_manager.delete(
                 table='prisoners',
@@ -967,9 +1260,10 @@ class ARCPrisonPlugin(Plugin):
             if success:
                 self._safe_log('info', f"[ARCPrison] Player {player_name} has been released and prison record deleted")
                 
-                # 如果玩家在线，传送到出狱点并发送释放消息
+                # 如果玩家在线，恢复模式/权限并传送到出狱点
                 online_player = self.server.get_player(player_name)
                 if online_player is not None:
+                    self._remove_prisoner_restrictions(online_player, previous_permission)
                     # 先尝试传送到出狱点，如果没有设置出狱点则只发送消息
                     if not self._teleport_player_to_release_point(player_name):
                         online_player.send_message(self.language_manager.GetText("PLAYER_RELEASED"))
