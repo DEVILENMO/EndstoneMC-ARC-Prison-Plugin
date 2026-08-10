@@ -1,5 +1,6 @@
 # 弧光监狱插件 (ARC Prison Plugin)
 
+[![Codacy Grade](https://app.codacy.com/project/badge/Grade/5c6867022de040649eaf44c5a3acd921)](https://app.codacy.com/gh/ARC-Minecraft/EndstoneMC-ARC-Prison-Plugin/dashboard?utm_source=gh&utm_medium=referral&utm_content=&utm_campaign=Badge_grade)
 [![版本](https://img.shields.io/badge/版本-0.0.1-blue.svg)](https://github.com/EndstoneMC/python-example-plugin)
 [![EndStone](https://img.shields.io/badge/EndStone-0.10+-green.svg)](https://github.com/EndstoneMC/endstone)
 [![Python](https://img.shields.io/badge/Python-3.8+-yellow.svg)](https://www.python.org/)
