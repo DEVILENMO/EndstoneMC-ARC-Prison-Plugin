@@ -182,7 +182,8 @@ class ARCPrisonPlugin(Plugin):
         """初始化默认配置项"""
         self.setting_manager = SettingManager()
         defaults = {
-            "NEW_PLAYER_AUTO_JAIL": "true",
+            # 新玩家自动入狱默认关闭，避免玩家刚进服就被关入监狱
+            "NEW_PLAYER_AUTO_JAIL": "false",
             "NEW_PLAYER_JAIL_DURATION": "-1",
             "NEW_PLAYER_JAIL_REASON": "请阅读游戏守则，等待管理员审核放行",
             "QUICK_JAIL_DURATION": "30",
