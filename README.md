@@ -1,7 +1,7 @@
 # 弧光监狱插件 (ARC Prison Plugin)
 
 [![Codacy Grade](https://app.codacy.com/project/badge/Grade/5c6867022de040649eaf44c5a3acd921)](https://app.codacy.com/gh/ARC-Minecraft/EndstoneMC-ARC-Prison-Plugin/dashboard?utm_source=gh&utm_medium=referral&utm_content=&utm_campaign=Badge_grade)
-[![版本](https://img.shields.io/badge/版本-0.0.1-blue.svg)](https://github.com/EndstoneMC/python-example-plugin)
+[![版本](https://img.shields.io/badge/版本-0.0.2-blue.svg)](https://github.com/ARC-Minecraft/EndstoneMC-ARC-Prison-Plugin)
 [![EndStone](https://img.shields.io/badge/EndStone-0.10+-green.svg)](https://github.com/EndstoneMC/endstone)
 [![Python](https://img.shields.io/badge/Python-3.8+-yellow.svg)](https://www.python.org/)
 
@@ -44,7 +44,7 @@
 |------|----------|------|----------|
 | `/prison` | 所有玩家 | `/prison` | 打开监狱管理面板，查看当前坐牢玩家状态 |
 | `/setprisonpos` | OP | `/setprisonpos [prison\|release]` | 设置监狱位置或出狱位置 |
-| `/jail` | OP | `/jail <玩家名> <时间(分钟)> [原因]` | 将指定玩家关入监狱 |
+| `/jail` | OP | `/jail <玩家名> [时间(分钟)\|-1/无期] [原因]` | 将指定玩家关入监狱。只填玩家名则一键入狱（默认 30 分钟，可在配置改） |
 
 ### 指令详细说明
 
@@ -64,14 +64,17 @@
 - 监狱位置为必需设置，出狱位置为可选
 - 如果未设置出狱位置，释放时玩家将留在原地
 
-#### `/jail` - 关押指令
+#### `/jail` - 关押指令（支持一键入狱）
 ```bash
-/jail Steve 60 恶意破坏建筑     # 关押Steve 60分钟，原因：恶意破坏建筑
-/jail Alex 120                  # 关押Alex 120分钟，无具体原因
+/jail Steve                        # 一键入狱：默认 30 分钟，原因用配置 QUICK_JAIL_REASON
+/jail Steve 乱杀                   # 一键入狱 + 原因（时长仍用默认）
+/jail Steve 60 恶意破坏建筑         # 关押 Steve 60 分钟
+/jail Alex -1 严重违规              # 无期徒刑
 ```
-- 时间单位为分钟，必须为正整数
-- 原因为可选参数，未填写时显示"未指定原因"
-- 关押成功后会向全服广播消息
+- 只填玩家名即可一键入狱，默认时长见 `QUICK_JAIL_DURATION`（默认 30 分钟）
+- 第二段若能解析为时长（正整数 / `-1` / `无期`），则后面都是原因；否则整段当作原因
+- 关押成功后会向全服广播
+- **弧光天星 / AstrBot** 通过 `api_quick_jail` 调用同一套逻辑（工具名 `mc_jail_player`）
 
 ## 🔧 API 接口文档
 
@@ -113,6 +116,15 @@ if info:
 ```
 
 ### 管理操作接口
+
+#### `api_quick_jail(player_name, duration_minutes=None, reason="", jailed_by="弧光天星", announce=True) -> dict`
+一键入狱。时长/原因为空时使用 `QUICK_JAIL_DURATION` / `QUICK_JAIL_REASON`。返回 `{"ok": bool, "text"|"error": str}`。
+
+#### `api_quick_release(player_name, announce=True) -> dict`
+释放在押玩家，返回结构同上。
+
+#### `api_format_prisoners_text() -> str`
+当前在押名单纯文本，供 AI 工具直接阅读。
 
 #### `api_jail_player(player_name: str, duration_minutes: int, reason: str, jailed_by: str) -> bool`
 将指定玩家关入监狱
@@ -280,7 +292,12 @@ RELEASE_SUCCESS=§a成功释放玩家 §c{0}
 
 ## 📝 更新日志
 
-### v0.0.1 (当前版本)
+### v0.0.2
+- ✨ `/jail <玩家>` 支持一键入狱（默认 30 分钟，可配置）
+- 🔌 新增 `api_quick_jail` / `api_quick_release` / `api_format_prisoners_text`，供弧光天星与 AstrBot 工具调用
+- 🌐 首次安装自动写入中文语言默认值
+
+### v0.0.1
 - ✨ 完整的监狱管理系统
 - 🎨 可视化管理面板（关押+释放功能）
 - 🌍 多语言支持（中英双语）

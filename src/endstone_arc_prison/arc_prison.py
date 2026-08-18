@@ -43,8 +43,8 @@ class ARCPrisonPlugin(Plugin):
             "usages": ["/setprisonpos [prison|release]"]
         },
         "jail": {
-            "description": "Jail a player for specified time (-1 = life sentence), op only.",
-            "usages": ["/jail [PlayerName: string] [Minutes: int] [Reason: string]"]
+            "description": "One-click jail. Duration optional (minutes or -1/life). OP only.",
+            "usages": ["/jail <PlayerName: string> [Duration: string] [Reason: string]"]
         }
     }
 
@@ -185,6 +185,8 @@ class ARCPrisonPlugin(Plugin):
             "NEW_PLAYER_AUTO_JAIL": "true",
             "NEW_PLAYER_JAIL_DURATION": "-1",
             "NEW_PLAYER_JAIL_REASON": "请阅读游戏守则，等待管理员审核放行",
+            "QUICK_JAIL_DURATION": "30",
+            "QUICK_JAIL_REASON": "弧光天星一键入狱",
         }
         for key, default_value in defaults.items():
             current = SettingManager.setting_dict.get(key)
@@ -635,55 +637,91 @@ class ARCPrisonPlugin(Plugin):
             
         return True
     
+    def _default_quick_jail_duration(self) -> int:
+        parsed = self._parse_jail_duration(self.setting_manager.GetSetting("QUICK_JAIL_DURATION"))
+        return parsed if parsed is not None else 30
+
+    def _default_quick_jail_reason(self) -> str:
+        reason = str(self.setting_manager.GetSetting("QUICK_JAIL_REASON") or "").strip()
+        return reason or self.language_manager.GetText("NO_REASON_SPECIFIED")
+
+    def _resolve_player_name(self, player_name: str) -> str:
+        name = str(player_name or "").strip()
+        if not name:
+            return ""
+        online = self.server.get_player(name)
+        if online is not None:
+            return str(online.name)
+        lowered = name.lower()
+        partial = []
+        for player in list(self.server.online_players or []):
+            current = str(getattr(player, "name", "") or "")
+            if not current:
+                continue
+            if current.lower() == lowered:
+                return current
+            if lowered in current.lower():
+                partial.append(current)
+        if len(partial) == 1:
+            return partial[0]
+        return name
+
+    def _prison_position_ready(self) -> bool:
+        return self.db_manager.query_one(
+            "SELECT id FROM prison_positions ORDER BY id DESC LIMIT 1"
+        ) is not None
+
+    def _announce_jail(self, player_name: str, duration_minutes: int, reason: str) -> str:
+        if self._is_life_sentence(duration_minutes):
+            sender_text = (
+                self.language_manager.GetText("JAIL_SUCCESS_LIFE").format(player_name)
+                + "\n"
+                + self.language_manager.GetText("JAIL_REASON").format(reason)
+            )
+            self.server.broadcast_message(
+                self.language_manager.GetText("JAIL_BROADCAST_LIFE").format(player_name, reason)
+            )
+            return sender_text
+        sender_text = (
+            self.language_manager.GetText("JAIL_SUCCESS").format(player_name, duration_minutes)
+            + "\n"
+            + self.language_manager.GetText("JAIL_REASON").format(reason)
+        )
+        self.server.broadcast_message(
+            self.language_manager.GetText("JAIL_BROADCAST").format(player_name, reason, duration_minutes)
+        )
+        return sender_text
+
     def _handle_jail_command(self, sender: CommandSender, args: list[str]) -> bool:
-        """处理关入监狱命令"""
-        # 检查是否为OP
+        """处理关入监狱命令；只填玩家名时走一键入狱默认刑期。"""
         if not sender.is_op:
             sender.send_message(self.language_manager.GetText("NO_PERMISSION"))
             return True
-        
-        # 检查参数
-        if len(args) < 2:
+
+        if not args:
             sender.send_message(self.language_manager.GetText("JAIL_USAGE"))
             return True
-        
+
         player_name = args[0]
-        duration_minutes = self._parse_jail_duration(args[1])
-        if duration_minutes is None:
-            sender.send_message(self.language_manager.GetText("TIME_MUST_POSITIVE"))
-            return True
-        
-        # 获取原因（可选）
-        reason = " ".join(args[2:]) if len(args) > 2 else self.language_manager.GetText("NO_REASON_SPECIFIED")
-        if not reason.strip():
-            reason = self.language_manager.GetText("NO_REASON_SPECIFIED")
-        
-        # 获取执行者名称
-        executor_name = sender.name if hasattr(sender, 'location') else "控制台"
-        
-        # 检查监狱是否已设置
-        prison_pos = self.db_manager.query_one("SELECT * FROM prison_positions ORDER BY id DESC LIMIT 1")
-        if not prison_pos:
-            sender.send_message(self.language_manager.GetText("PRISON_NOT_SET"))
-            return True
-        
-        # 关入监狱
-        if self.api_jail_player(player_name, duration_minutes, reason, executor_name):
-            if self._is_life_sentence(duration_minutes):
-                sender.send_message(self.language_manager.GetText("JAIL_SUCCESS_LIFE").format(player_name))
-                sender.send_message(self.language_manager.GetText("JAIL_REASON").format(reason))
-                self.server.broadcast_message(
-                    self.language_manager.GetText("JAIL_BROADCAST_LIFE").format(player_name, reason)
-                )
+        duration_minutes = None
+        reason_parts = []
+        if len(args) >= 2:
+            parsed = self._parse_jail_duration(args[1])
+            if parsed is not None:
+                duration_minutes = parsed
+                reason_parts = args[2:]
             else:
-                sender.send_message(self.language_manager.GetText("JAIL_SUCCESS").format(player_name, duration_minutes))
-                sender.send_message(self.language_manager.GetText("JAIL_REASON").format(reason))
-                self.server.broadcast_message(
-                    self.language_manager.GetText("JAIL_BROADCAST").format(player_name, reason, duration_minutes)
-                )
-        else:
-            sender.send_message(self.language_manager.GetText("JAIL_FAILED").format(player_name))
-        
+                reason_parts = args[1:]
+        reason = " ".join(reason_parts).strip()
+        executor_name = sender.name if hasattr(sender, "location") else "控制台"
+        result = self.api_quick_jail(
+            player_name,
+            duration_minutes=duration_minutes,
+            reason=reason,
+            jailed_by=executor_name,
+            announce=True,
+        )
+        sender.send_message(str(result.get("text") or result.get("error") or "关押失败"))
         return True
 
     # 监狱管理面板系统
@@ -1163,6 +1201,88 @@ class ARCPrisonPlugin(Plugin):
         except Exception as e:
             self._safe_log('error', f"[ARCPrison] Jail player error: {str(e)}")
             return False
+
+    def api_quick_jail(
+        self,
+        player_name: str,
+        duration_minutes: int | None = None,
+        reason: str = "",
+        jailed_by: str = "弧光天星",
+        announce: bool = True,
+        duration_text: str = "",
+    ) -> dict:
+        """一键入狱：时长/原因可空，走配置默认值。供指令、弧光天星、AstrBot 调用。"""
+        resolved = self._resolve_player_name(player_name)
+        if not resolved:
+            return {"ok": False, "error": "玩家名为空"}
+        if not self._prison_position_ready():
+            return {"ok": False, "error": self.language_manager.GetText("PRISON_NOT_SET")}
+        if self.api_is_player_imprisoned(resolved):
+            return {
+                "ok": False,
+                "error": self.language_manager.GetText("PLAYER_ALREADY_JAILED").format(resolved),
+            }
+        if duration_minutes is None and str(duration_text or "").strip():
+            duration_minutes = self._parse_jail_duration(duration_text)
+            if duration_minutes is None:
+                return {"ok": False, "error": self.language_manager.GetText("TIME_MUST_POSITIVE")}
+        if duration_minutes is None:
+            duration_minutes = self._default_quick_jail_duration()
+        elif duration_minutes != self.LIFE_SENTENCE_DURATION and duration_minutes <= 0:
+            return {"ok": False, "error": self.language_manager.GetText("TIME_MUST_POSITIVE")}
+        reason_text = str(reason or "").strip() or self._default_quick_jail_reason()
+        executor = str(jailed_by or "").strip() or "弧光天星"
+        if not self.api_jail_player(resolved, duration_minutes, reason_text, executor):
+            return {
+                "ok": False,
+                "error": self.language_manager.GetText("JAIL_FAILED").format(resolved),
+            }
+        if announce:
+            text = self._announce_jail(resolved, duration_minutes, reason_text)
+        elif self._is_life_sentence(duration_minutes):
+            text = self.language_manager.GetText("JAIL_SUCCESS_LIFE").format(resolved)
+        else:
+            text = self.language_manager.GetText("JAIL_SUCCESS").format(resolved, duration_minutes)
+        return {"ok": True, "text": text, "player_name": resolved}
+
+    def api_quick_release(self, player_name: str, announce: bool = True) -> dict:
+        """释放在押玩家，返回可供 AI 阅读的结果。"""
+        resolved = self._resolve_player_name(player_name)
+        if not resolved:
+            return {"ok": False, "error": "玩家名为空"}
+        if not self.api_is_player_imprisoned(resolved):
+            return {
+                "ok": False,
+                "error": self.language_manager.GetText("RELEASE_FAILED").format(resolved),
+            }
+        if not self.api_release_player(resolved):
+            return {
+                "ok": False,
+                "error": self.language_manager.GetText("RELEASE_FAILED").format(resolved),
+            }
+        text = self.language_manager.GetText("RELEASE_SUCCESS").format(resolved)
+        if announce:
+            self.server.broadcast_message(
+                self.language_manager.GetText("RELEASE_BROADCAST").format(resolved)
+            )
+        return {"ok": True, "text": text, "player_name": resolved}
+
+    def api_format_prisoners_text(self) -> str:
+        """当前在押名单的纯文本，供弧光天星 / AstrBot 工具使用。"""
+        prisoners = self.api_get_all_imprisoned_players()
+        if not prisoners:
+            return self.language_manager.GetText("PRISON_PANEL_NO_PRISONERS")
+        lines = [f"当前在押 {len(prisoners)} 人:"]
+        for item in prisoners:
+            name = item.get("player_name") or "?"
+            reason = item.get("reason") or self.language_manager.GetText("NO_REASON_SPECIFIED")
+            online = "在线" if item.get("is_online") else "离线"
+            if item.get("is_life_sentence") or item.get("sentence_duration") == self.LIFE_SENTENCE_DURATION:
+                remain = self.language_manager.GetText("PRISON_PANEL_LIFE_SENTENCE")
+            else:
+                remain = f"{item.get('remaining_minutes', 0)} 分钟"
+            lines.append(f"• {name}  剩余:{remain}  原因:{reason}  [{online}]")
+        return "\n".join(lines)
     
     def api_release_player(self, player_name: str) -> bool:
         """

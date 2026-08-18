@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "endstone_arc_prison"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = []
 authors = [
     { name = "DEVILENMO", email = "DEVILENMO@gmail.com" },
@@ -15,7 +15,10 @@ license = { file = "LICENSE" }
 keywords = ["endstone", "plugin"]
 
 [project.urls]
-Homepage = "https://github.com/EndstoneMC/python-example-plugin"
+Homepage = "https://github.com/ARC-Minecraft/EndstoneMC-ARC-Prison-Plugin"
 
 [project.entry-points."endstone"]
 arc_prison = "endstone_arc_prison:ARCPrisonPlugin"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/endstone_arc_prison"]
