@@ -11,6 +11,7 @@
 
 ### 📋 核心功能
 - **完整监狱系统**: 支持玩家关押、释放、刑期管理
+- **无期徒刑支持**: 支持 `-1` 或 `life`/`无期` 等关键字设置无期徒刑
 - **智能UI面板**: 直观的图形化管理界面，支持关押和释放操作
 - **位置管理**: 设置监狱位置和出狱点，支持跨维度传送
 - **自动监控**: 10秒定时检查，防止玩家逃离监狱范围
@@ -31,10 +32,11 @@
 
 ## 📦 安装说明
 
-1. 下载插件文件到服务器的 `plugins` 目录
-2. 重启服务器或使用插件管理器重新加载
-3. 插件将自动创建必要的数据库和配置文件
-4. 使用 `/setprisonpos prison` 设置监狱位置开始使用
+1. 构建项目生成 `dist/ARCPrison/` 目录
+2. 将 `dist/ARCPrison/` 目录下的所有文件复制到服务器的 `plugins/ARCPrison/` 目录
+3. 重启服务器或使用插件管理器重新加载
+4. 插件将自动创建必要的数据库和配置文件
+5. 使用 `/setprisonpos prison` 设置监狱位置开始使用
 
 ## 📋 指令详解
 
@@ -70,9 +72,12 @@
 /jail Steve 乱杀                   # 一键入狱 + 原因（时长仍用默认）
 /jail Steve 60 恶意破坏建筑         # 关押 Steve 60 分钟
 /jail Alex -1 严重违规              # 无期徒刑
+/jail Alex life 严重违规            # 无期徒刑（life 关键字）
 ```
 - 只填玩家名即可一键入狱，默认时长见 `QUICK_JAIL_DURATION`（默认 30 分钟）
-- 第二段若能解析为时长（正整数 / `-1` / `无期`），则后面都是原因；否则整段当作原因
+- 第二段若能解析为时长（正整数 / `-1` / `life` / `无期`），则后面都是原因；否则整段当作原因
+- 原因为可选参数，未填写时显示"未指定原因"
+- 无期徒刑不会自动释放，需管理员手动释放
 - 关押成功后会向全服广播
 - **弧光天星 / AstrBot** 通过 `api_quick_jail` 调用同一套逻辑（工具名 `mc_jail_player`）
 
@@ -107,11 +112,11 @@ if info:
 {
     'player_name': str,           # 玩家姓名
     'prison_time': str,           # 入狱时间
-    'sentence_duration': int,     # 原始刑期（分钟）
-    'sentence_end_time': str,     # 刑期结束时间
-    'remaining_minutes': int,     # 剩余时间（分钟）
+    'sentence_duration': int,     # 原始刑期（分钟），-1 表示无期徒刑
+    'sentence_end_time': str,     # 刑期结束时间，无期徒刑为 "9999-12-31 23:59:59"
+    'remaining_minutes': int,     # 剩余时间（分钟），无期徒刑为 -1
     'reason': str,                # 入狱原因
-    'jailed_by': str             # 执行关押的管理员
+    'jailed_by': str              # 执行关押的管理员
 }
 ```
 
@@ -237,11 +242,12 @@ class MyPlugin(Plugin):
 - `player_name` - 玩家姓名
 - `player_uuid` - 玩家UUID
 - `prison_time` - 入狱时间
-- `sentence_duration` - 刑期时长
-- `sentence_end_time` - 刑期结束时间
+- `sentence_duration` - 刑期时长（分钟，-1 表示无期徒刑）
+- `sentence_end_time` - 刑期结束时间（无期徒刑为 "9999-12-31 23:59:59"）
 - `reason` - 入狱原因
 - `jailed_by` - 执行者
-- `is_active` - 是否在服刑中
+- `previous_permission` - 入狱前的权限等级（visitor/member/operator）
+- `is_active` - 是否在服刑中（1: 服刑中, 0: 已释放）
 
 **数据库文件位置**: `plugins/ARCPrison/prison.db`
 
@@ -249,9 +255,11 @@ class MyPlugin(Plugin):
 
 ### 语言文件配置
 
-语言文件位于：`plugins/ARCPrison/`
+语言文件位于：`dist/ARCPrison/`
 - `CN.txt` - 中文语言包
 - `EN.txt` - 英文语言包
+
+> **注意**：构建项目后，语言文件会在 `dist/ARCPrison/` 目录下，部署时需将该目录下的所有文件复制到服务器的 `plugins/ARCPrison/` 目录。
 
 ### 自定义语言文本
 
@@ -302,12 +310,15 @@ RELEASE_SUCCESS=§a成功释放玩家 §c{0}
 
 ### v0.0.1
 - ✨ 完整的监狱管理系统
+- ⚡ **无期徒刑支持**（使用 `-1`/`life`/`无期` 等关键字）
 - 🎨 可视化管理面板（关押+释放功能）
 - 🌍 多语言支持（中英双语）
 - 🔒 自动监控防逃系统
 - 🔌 完整的API接口
 - 📊 SQLite数据库存储
 - 🚀 跨维度传送支持
+- 👤 保留玩家入狱前权限，释放后自动恢复
+- 🆕 新玩家自动入狱功能（可配置）
 
 ## 🤝 贡献指南
 
