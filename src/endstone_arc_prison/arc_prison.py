@@ -3,7 +3,6 @@ import os
 import json
 from pathlib import Path
 
-from endstone import GameMode
 from endstone.command import Command, CommandSender
 from endstone.event import (
     event_handler,
@@ -12,7 +11,6 @@ from endstone.event import (
     PlayerInteractEvent,
     PlayerCommandEvent,
     PlayerJoinEvent,
-    PlayerGameModeChangeEvent,
 )
 from endstone.plugin import Plugin
 from endstone.form import ActionForm, ModalForm, Label, TextInput
@@ -156,6 +154,7 @@ class ARCPrisonPlugin(Plugin):
             "reason": "TEXT NOT NULL",  # 入狱原因
             "jailed_by": "TEXT NOT NULL",  # 执行者
             "previous_permission": "TEXT",  # 入狱前的 Bedrock 权限等级
+            "player_xuid": "TEXT",  # 入狱时 xuid，离线释放时写回 permissions.json
             "is_active": "INTEGER NOT NULL DEFAULT 1"  # 是否处于服刑状态 (0: 已释放, 1: 服刑中)
         }
         
@@ -165,6 +164,7 @@ class ARCPrisonPlugin(Plugin):
             self._safe_log('error', "[ARCPrison] Failed to create prisoners table")
 
         self._ensure_column("prisoners", "previous_permission", "TEXT")
+        self._ensure_column("prisoners", "player_xuid", "TEXT")
 
         # 已知玩家表（用于判断是否为新玩家）
         known_player_fields = {
@@ -281,12 +281,18 @@ class ARCPrisonPlugin(Plugin):
             self._safe_log('error', f"[ARCPrison] Get bedrock permission error: {str(e)}")
         return "member"
 
-    def _set_player_bedrock_permission(self, player, permission_level: str) -> bool:
-        """通过 permissions.json 设置 Bedrock 权限（visitor/member/operator）"""
+    def _normalize_restore_permission(self, previous_permission: str | None) -> str:
+        """释放后至少恢复为 member，避免仍停留在 visitor"""
+        restore_level = previous_permission if previous_permission in ("visitor", "member", "operator") else "member"
+        if restore_level == "visitor":
+            return "member"
+        return restore_level
+
+    def _set_bedrock_permission_by_xuid(self, xuid: str, permission_level: str, player_name: str = "") -> bool:
+        """通过 xuid 写 permissions.json（玩家可离线）"""
         try:
-            xuid = getattr(player, "xuid", None)
             if not xuid:
-                self._safe_log('warning', f"[ARCPrison] No xuid for {player.name}, skip permission change")
+                self._safe_log('warning', f"[ARCPrison] Empty xuid for {player_name or 'unknown'}, skip permission change")
                 return False
 
             permissions_path = Path("permissions.json")
@@ -310,31 +316,50 @@ class ARCPrisonPlugin(Plugin):
                 json.dump(permissions, f, indent=4)
 
             self.server.dispatch_command(self.server.command_sender, "permission reload")
-            self._safe_log('info', f"[ARCPrison] Set {player.name} permission to {permission_level}")
+            label = player_name or str(xuid)
+            self._safe_log('info', f"[ARCPrison] Set {label} permission to {permission_level}")
             return True
         except Exception as e:
             self._safe_log('error', f"[ARCPrison] Set bedrock permission error: {str(e)}")
             return False
 
+    def _set_player_bedrock_permission(self, player, permission_level: str) -> bool:
+        """通过 permissions.json 设置在线玩家的 Bedrock 权限（visitor/member/operator）"""
+        xuid = getattr(player, "xuid", None)
+        if not xuid:
+            self._safe_log('warning', f"[ARCPrison] No xuid for {player.name}, skip permission change")
+            return False
+        return self._set_bedrock_permission_by_xuid(str(xuid), permission_level, player.name)
+
     def _apply_prisoner_restrictions(self, player) -> None:
-        """对坐牢玩家施加冒险模式与游客权限"""
-        try:
-            player.game_mode = GameMode.ADVENTURE
-        except Exception as e:
-            self._safe_log('error', f"[ARCPrison] Set adventure mode error: {str(e)}")
+        """对坐牢玩家施加游客权限（不改游戏模式；破坏/交互由事件拦截）"""
         self._set_player_bedrock_permission(player, "visitor")
 
-    def _remove_prisoner_restrictions(self, player, previous_permission: str = "member") -> None:
-        """释放时恢复生存模式与原权限"""
+    def _remove_prisoner_restrictions(
+        self,
+        previous_permission: str = "member",
+        player=None,
+        player_xuid: str | None = None,
+        player_name: str = "",
+    ) -> None:
+        """释放时恢复原权限（在线/离线均可，不改游戏模式）"""
+        restore_level = self._normalize_restore_permission(previous_permission)
+        if player is not None:
+            self._set_player_bedrock_permission(player, restore_level)
+            return
+        xuid = str(player_xuid or "").strip()
+        if xuid:
+            self._set_bedrock_permission_by_xuid(xuid, restore_level, player_name)
+
+    def _restore_stale_visitor_if_needed(self, player) -> None:
+        """兼容旧版：离线出狱后仍卡在 visitor 的玩家，进服时补恢复"""
         try:
-            player.game_mode = GameMode.SURVIVAL
+            if self._get_player_bedrock_permission(player) != "visitor":
+                return
+            self._set_player_bedrock_permission(player, "member")
+            self._safe_log('info', f"[ARCPrison] Restored stale visitor permission for {player.name}")
         except Exception as e:
-            self._safe_log('error', f"[ARCPrison] Restore survival mode error: {str(e)}")
-        restore_level = previous_permission if previous_permission in ("visitor", "member", "operator") else "member"
-        # 释放后至少恢复为 member，避免仍停留在 visitor
-        if restore_level == "visitor":
-            restore_level = "member"
-        self._set_player_bedrock_permission(player, restore_level)
+            self._safe_log('error', f"[ARCPrison] Restore stale visitor error: {str(e)}")
 
     def _handle_player_join_delayed(self, player_name: str) -> None:
         """玩家加入后的延迟处理：新玩家入狱 / 在押玩家重新施加限制"""
@@ -348,6 +373,9 @@ class ARCPrisonPlugin(Plugin):
                 self._teleport_player_to_prison(player.name)
                 self._mark_player_known(player)
                 return
+
+            # 已释放但仍可能残留 visitor（尤其是离线出狱）
+            self._restore_stale_visitor_if_needed(player)
 
             if player.is_op:
                 self._mark_player_known(player)
@@ -438,16 +466,6 @@ class ARCPrisonPlugin(Plugin):
             self._safe_log('info', f"[ARCPrison] Prevented imprisoned player {event.player.name} from using command: {event.command}")
 
     @event_handler
-    def on_player_game_mode_change(self, event: PlayerGameModeChangeEvent):
-        """强制坐牢玩家保持冒险模式"""
-        if event.player.is_op:
-            return
-
-        if self.api_is_player_imprisoned(event.player.name) and event.new_game_mode != GameMode.ADVENTURE:
-            event.is_cancelled = True
-            event.player.send_message(self.language_manager.GetText("PRISONER_CANNOT_CHANGE_GAMEMODE"))
-
-    @event_handler
     def on_player_join(self, event: PlayerJoinEvent):
         """玩家加入：新玩家默认入狱，在押玩家重新施加限制"""
         player_name = event.player.name
@@ -508,12 +526,6 @@ class ARCPrisonPlugin(Plugin):
                 # 检查玩家是否在线且距离监狱位置
                 online_player = self.server.get_player(player_name)
                 if online_player is not None:
-                    # 强制保持冒险模式
-                    try:
-                        if online_player.game_mode != GameMode.ADVENTURE:
-                            online_player.game_mode = GameMode.ADVENTURE
-                    except Exception:
-                        pass
                     self._check_prisoner_location(online_player, prison_pos)
                     
         except Exception as e:
@@ -1162,8 +1174,10 @@ class ARCPrisonPlugin(Plugin):
 
             online_player = self.server.get_player(player_name)
             previous_permission = "member"
+            player_xuid = ""
             if online_player is not None:
                 previous_permission = self._get_player_bedrock_permission(online_player)
+                player_xuid = str(getattr(online_player, "xuid", "") or "")
             
             prisoner_data = {
                 'player_name': player_name,
@@ -1174,6 +1188,7 @@ class ARCPrisonPlugin(Plugin):
                 'reason': reason,
                 'jailed_by': jailed_by,
                 'previous_permission': previous_permission,
+                'player_xuid': player_xuid,
                 'is_active': 1
             }
             
@@ -1189,7 +1204,7 @@ class ARCPrisonPlugin(Plugin):
                 duration_text = "life" if self._is_life_sentence(duration_minutes) else f"{duration_minutes} minutes"
                 self._safe_log('info', f"[ARCPrison] Player {player_name} jailed for {duration_text} by {jailed_by}. Reason: {reason}")
                 
-                # 如果玩家在线：冒险模式 + 游客权限 + 传送监狱
+                # 如果玩家在线：游客权限 + 传送监狱（不改游戏模式）
                 if online_player is not None:
                     self._apply_prisoner_restrictions(online_player)
                 self._teleport_player_to_prison(player_name)
@@ -1368,8 +1383,10 @@ class ARCPrisonPlugin(Plugin):
                 (player_name,)
             )
             previous_permission = "member"
+            player_xuid = ""
             if prisoner_data:
                 previous_permission = prisoner_data.get("previous_permission") or "member"
+                player_xuid = str(prisoner_data.get("player_xuid") or "")
 
             # 直接删除坐牢记录
             success = self.db_manager.delete(
@@ -1381,13 +1398,27 @@ class ARCPrisonPlugin(Plugin):
             if success:
                 self._safe_log('info', f"[ARCPrison] Player {player_name} has been released and prison record deleted")
                 
-                # 如果玩家在线，恢复模式/权限并传送到出狱点
                 online_player = self.server.get_player(player_name)
                 if online_player is not None:
-                    self._remove_prisoner_restrictions(online_player, previous_permission)
-                    # 先尝试传送到出狱点，如果没有设置出狱点则只发送消息
+                    # 在线：恢复权限并传送出狱点
+                    if not player_xuid:
+                        player_xuid = str(getattr(online_player, "xuid", "") or "")
+                    self._remove_prisoner_restrictions(
+                        previous_permission,
+                        player=online_player,
+                        player_xuid=player_xuid,
+                        player_name=player_name,
+                    )
                     if not self._teleport_player_to_release_point(player_name):
                         online_player.send_message(self.language_manager.GetText("PLAYER_RELEASED"))
+                else:
+                    # 离线：仍写回 permissions.json，避免下次进服卡在 visitor
+                    self._remove_prisoner_restrictions(
+                        previous_permission,
+                        player=None,
+                        player_xuid=player_xuid,
+                        player_name=player_name,
+                    )
                 
             return success
             

@@ -1,7 +1,7 @@
 # 弧光监狱插件 (ARC Prison Plugin)
 
 [![Codacy Grade](https://app.codacy.com/project/badge/Grade/5c6867022de040649eaf44c5a3acd921)](https://app.codacy.com/gh/ARC-Minecraft/EndstoneMC-ARC-Prison-Plugin/dashboard?utm_source=gh&utm_medium=referral&utm_content=&utm_campaign=Badge_grade)
-[![版本](https://img.shields.io/badge/版本-0.0.3-blue.svg)](https://github.com/ARC-Minecraft/EndstoneMC-ARC-Prison-Plugin)
+[![版本](https://img.shields.io/badge/版本-0.0.4-blue.svg)](https://github.com/ARC-Minecraft/EndstoneMC-ARC-Prison-Plugin)
 [![EndStone](https://img.shields.io/badge/EndStone-0.10+-green.svg)](https://github.com/EndstoneMC/endstone)
 [![Python](https://img.shields.io/badge/Python-3.8+-yellow.svg)](https://www.python.org/)
 
@@ -299,6 +299,10 @@ RELEASE_SUCCESS=§a成功释放玩家 §c{0}
 - 反作弊措施
 
 ## 📝 更新日志
+
+### v0.0.4
+- 🐛 修复离线出狱后仍卡在 `visitor`、无法交互的问题（释放时无论在线都写回权限；进服再兜底）
+- ♻️ 入狱不再强制切换冒险/生存模式，仅用游客权限 + 事件拦截限制行为
 
 ### v0.0.3
 - ✨ 新玩家自动入狱默认关闭（避免首次进服被系统关押）
