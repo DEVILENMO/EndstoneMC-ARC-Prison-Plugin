@@ -2,7 +2,9 @@ import datetime
 import os
 import json
 from pathlib import Path
+from typing import Callable, Optional
 
+from endstone import Player
 from endstone.command import Command, CommandSender
 from endstone.event import (
     event_handler,
@@ -71,6 +73,34 @@ class ARCPrisonPlugin(Plugin):
         else:
             # 如果logger未初始化，使用print
             print(f"[{level.upper()}] {message}")
+
+    def _resolve_online_player(self, xuid: str = "", name: str = "") -> Optional[Player]:
+        """从 online_players 重取活对象，避免对已销毁 Player 调用方法导致 purecall 崩服。"""
+        xuid_s = str(xuid or "").strip()
+        if xuid_s:
+            for p in self.server.online_players:
+                if str(getattr(p, "xuid", "") or "").strip() == xuid_s:
+                    return p
+        name_s = str(name or "").strip()
+        if name_s:
+            try:
+                return self.server.get_player(name_s)
+            except Exception:
+                return None
+        return None
+
+    def run_player_task(self, player: Player, fn: Callable[[Player], None], delay: int = 0):
+        """调度仅对仍在线玩家执行的回调；闭包只存 xuid/name。"""
+        xuid = str(getattr(player, "xuid", "") or "").strip()
+        name = str(getattr(player, "name", "") or "").strip()
+
+        def _wrapped() -> None:
+            p = self._resolve_online_player(xuid, name)
+            if p is None:
+                return
+            fn(p)
+
+        return self.server.scheduler.run_task(self, _wrapped, delay=delay)
 
     def on_load(self) -> None:
         self._safe_log('info', "[ARCPrison]on_load is called!")
@@ -361,16 +391,14 @@ class ARCPrisonPlugin(Plugin):
         except Exception as e:
             self._safe_log('error', f"[ARCPrison] Restore stale visitor error: {str(e)}")
 
-    def _handle_player_join_delayed(self, player_name: str) -> None:
+    def _handle_player_join_delayed(self, player: Player) -> None:
         """玩家加入后的延迟处理：新玩家入狱 / 在押玩家重新施加限制"""
         try:
-            player = self.server.get_player(player_name)
-            if player is None:
-                return
+            player_name = player.name
 
-            if self.api_is_player_imprisoned(player.name):
+            if self.api_is_player_imprisoned(player_name):
                 self._apply_prisoner_restrictions(player)
-                self._teleport_player_to_prison(player.name)
+                self._teleport_player_to_prison(player_name)
                 self._mark_player_known(player)
                 return
 
@@ -407,7 +435,7 @@ class ARCPrisonPlugin(Plugin):
             if not reason:
                 reason = self.language_manager.GetText("NEW_PLAYER_DEFAULT_REASON")
 
-            if self.api_jail_player(player.name, duration, reason, "System"):
+            if self.api_jail_player(player_name, duration, reason, "System"):
                 self._mark_player_known(player)
                 if self._is_life_sentence(duration):
                     self.server.broadcast_message(
@@ -468,16 +496,11 @@ class ARCPrisonPlugin(Plugin):
     @event_handler
     def on_player_join(self, event: PlayerJoinEvent):
         """玩家加入：新玩家默认入狱，在押玩家重新施加限制"""
-        player_name = event.player.name
         try:
-            self.server.scheduler.run_task(
-                plugin=self,
-                task=lambda: self._handle_player_join_delayed(player_name),
-                delay=20,
-            )
+            self.run_player_task(event.player, self._handle_player_join_delayed, delay=20)
         except Exception as e:
             self._safe_log('error', f"[ARCPrison] Schedule join handler error: {str(e)}")
-            self._handle_player_join_delayed(player_name)
+            self._handle_player_join_delayed(event.player)
 
     # 主要功能
     # 监狱监控系统
@@ -524,24 +547,26 @@ class ARCPrisonPlugin(Plugin):
                         continue
                 
                 # 检查玩家是否在线且距离监狱位置
-                online_player = self.server.get_player(player_name)
-                if online_player is not None:
-                    self._check_prisoner_location(online_player, prison_pos)
+                self._check_prisoner_location(player_name, prison_pos)
                     
         except Exception as e:
             self._safe_log('error', f"[ARCPrison] Prison monitor callback error: {str(e)}")
     
-    def _check_prisoner_location(self, player, prison_pos):
+    def _check_prisoner_location(self, player_name: str, prison_pos):
         """检查坐牢玩家的位置，如果距离监狱太远则传送回去"""
         try:
+            player = self._resolve_online_player(name=player_name)
+            if player is None:
+                return
+
             player_loc = player.location
             
             # 检查是否在同一维度
             if player_loc.dimension.name != prison_pos['prison_dimension']:
                 # 不在同一维度，传送回监狱
-                self._teleport_player_to_prison(player.name)
+                self._teleport_player_to_prison(player_name)
                 player.send_message(self.language_manager.GetText("PRISONER_TELEPORTED_BACK_DIMENSION"))
-                self._safe_log('info', f"[ARCPrison] Teleported {player.name} back to prison (wrong dimension)")
+                self._safe_log('info', f"[ARCPrison] Teleported {player_name} back to prison (wrong dimension)")
                 return
             
             # 计算曼哈顿距离
@@ -553,9 +578,9 @@ class ARCPrisonPlugin(Plugin):
             
             # 如果距离大于20，传送回监狱
             if distance > 20:
-                self._teleport_player_to_prison(player.name)
+                self._teleport_player_to_prison(player_name)
                 player.send_message(self.language_manager.GetText("PRISONER_TELEPORTED_BACK_DISTANCE").format(int(distance)))
-                self._safe_log('info', f"[ARCPrison] Teleported {player.name} back to prison (distance: {distance:.1f})")
+                self._safe_log('info', f"[ARCPrison] Teleported {player_name} back to prison (distance: {distance:.1f})")
                 
         except Exception as e:
             self._safe_log('error', f"[ARCPrison] Check prisoner location error: {str(e)}")
@@ -821,9 +846,10 @@ class ARCPrisonPlugin(Plugin):
             
             # 为每个可关押的玩家添加按钮
             for target_player in available_players:
+                target_name = target_player.name
                 player_select_panel.add_button(
-                    target_player.name,
-                    on_click=lambda sender, target=target_player: self._show_jail_input_panel(sender, target)
+                    target_name,
+                    on_click=lambda sender, name=target_name: self._show_jail_input_panel(sender, name)
                 )
             
             # 添加返回按钮
@@ -838,12 +864,12 @@ class ARCPrisonPlugin(Plugin):
             self._safe_log('error', f"[ARCPrison] Show jail player select panel error: {str(e)}")
             player.send_message(self.language_manager.GetText("PRISON_PANEL_ERROR"))
     
-    def _show_jail_input_panel(self, player, target_player):
+    def _show_jail_input_panel(self, player, target_name: str):
         """显示关押参数输入面板"""
         try:
             # 添加信息标签
             info_label = Label(
-                text=self.language_manager.GetText("JAIL_INPUT_INFO_LABEL").format(target_player.name)
+                text=self.language_manager.GetText("JAIL_INPUT_INFO_LABEL").format(target_name)
             )
             
             # 坐牢时长输入（-1 为无期徒刑）
@@ -872,7 +898,7 @@ class ARCPrisonPlugin(Plugin):
                         result_form = ActionForm(
                             title=self.language_manager.GetText("JAIL_RESULT_PANEL_TITLE"),
                             content=self.language_manager.GetText("JAIL_INPUT_INVALID_DURATION"),
-                            on_close=lambda s: self._show_jail_input_panel(s, target_player)
+                            on_close=lambda s, name=target_name: self._show_jail_input_panel(s, name)
                         )
                         sender.send_form(result_form)
                         return
@@ -889,29 +915,29 @@ class ARCPrisonPlugin(Plugin):
                         return
                     
                     # 执行关押
-                    success = self.api_jail_player(target_player.name, duration_minutes, reason, sender.name)
+                    success = self.api_jail_player(target_name, duration_minutes, reason, sender.name)
                     
                     if success:
                         if self._is_life_sentence(duration_minutes):
                             result_content = self.language_manager.GetText("JAIL_INPUT_SUCCESS_LIFE").format(
-                                target_player.name, reason
+                                target_name, reason
                             )
                             self.server.broadcast_message(
                                 self.language_manager.GetText("JAIL_BROADCAST_LIFE").format(
-                                    target_player.name, reason
+                                    target_name, reason
                                 )
                             )
                         else:
                             result_content = self.language_manager.GetText("JAIL_INPUT_SUCCESS").format(
-                                target_player.name, duration_minutes, reason
+                                target_name, duration_minutes, reason
                             )
                             self.server.broadcast_message(
                                 self.language_manager.GetText("JAIL_BROADCAST").format(
-                                    target_player.name, reason, duration_minutes
+                                    target_name, reason, duration_minutes
                                 )
                             )
                     else:
-                        result_content = self.language_manager.GetText("JAIL_INPUT_FAILED").format(target_player.name)
+                        result_content = self.language_manager.GetText("JAIL_INPUT_FAILED").format(target_name)
                     
                     result_form = ActionForm(
                         title=self.language_manager.GetText("JAIL_RESULT_PANEL_TITLE"),
@@ -1502,7 +1528,7 @@ class ARCPrisonPlugin(Plugin):
                 return False
             
             # 如果玩家在线，传送到监狱
-            online_player = self.server.get_player(player_name)
+            online_player = self._resolve_online_player(name=player_name)
             if online_player is not None:
                 # 生成传送命令
                 position = (prison_pos['prison_x'], prison_pos['prison_y'], prison_pos['prison_z'])
@@ -1537,7 +1563,7 @@ class ARCPrisonPlugin(Plugin):
                 return False
             
             # 如果玩家在线，传送到出狱点
-            online_player = self.server.get_player(player_name)
+            online_player = self._resolve_online_player(name=player_name)
             if online_player is not None:
                 # 生成传送命令
                 position = (prison_config['release_x'], prison_config['release_y'], prison_config['release_z'])
