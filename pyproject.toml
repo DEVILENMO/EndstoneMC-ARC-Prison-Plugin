@@ -15,7 +15,7 @@ license = { file = "LICENSE" }
 keywords = ["endstone", "plugin"]
 
 [project.urls]
-Homepage = "https://github.com/ARC-Minecraft/EndstoneMC-ARC-Prison-Plugin"
+Homepage = "https://github.com/ARC-Game-Club/EndstoneMC-ARC-Prison-Plugin"
 
 [project.entry-points."endstone"]
 arc_prison = "endstone_arc_prison:ARCPrisonPlugin"
